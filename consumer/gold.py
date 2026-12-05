@@ -16,11 +16,10 @@ import sys
 
 try:
     import psycopg2
+    from db_config import connect
 except ImportError:
     print("Module 'psycopg2' manquant. Lance : pip install psycopg2-binary")
     sys.exit(1)
-
-DB = dict(host="localhost", port=5433, dbname="tanger_med", user="radar", password="radar")
 
 QUERIES = [
     ("gold_zone_summary", """
@@ -56,7 +55,7 @@ QUERIES = [
 
 def main():
     try:
-        conn = psycopg2.connect(**DB)
+        conn = connect()
     except Exception as e:
         print("Connexion PostgreSQL impossible. 'docker compose up -d' est-il lance ?")
         print("Erreur :", e)

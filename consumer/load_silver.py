@@ -16,14 +16,13 @@ import sys
 
 try:
     import psycopg2
+    from db_config import connect
 except ImportError:
     print("Module 'psycopg2' manquant. Lance : pip install psycopg2-binary")
     sys.exit(1)
 
 ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 SILVER_GLOB = os.path.join(ROOT, "data", "silver", "date=*", "hour=*", "silver.jsonl")
-
-DB = dict(host="localhost", port=5433, dbname="tanger_med", user="radar", password="radar")
 
 CREATE_TABLE = """
 CREATE TABLE IF NOT EXISTS silver_positions (
@@ -64,7 +63,7 @@ def main():
     print(f"{len(rows)} lignes Silver a charger.")
 
     try:
-        conn = psycopg2.connect(**DB)
+        conn = connect()
     except Exception as e:
         print("Connexion PostgreSQL impossible. Verifie que Docker tourne et que")
         print("'docker compose up -d' a ete lance a la racine du projet.")

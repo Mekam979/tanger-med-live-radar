@@ -24,12 +24,12 @@ from collections import Counter
 
 try:
     import psycopg2
+    from db_config import connect
 except ImportError:
     print("Module 'psycopg2' manquant. Lance : pip install psycopg2-binary")
     sys.exit(1)
 
 PORT_LAT, PORT_LON = 35.895, -5.502  # Tanger Med (voir contract.yaml : port_reference)
-DB = dict(host="localhost", port=5433, dbname="tanger_med", user="radar", password="radar")
 
 CREATE_TABLE = """
 CREATE TABLE IF NOT EXISTS silver_enriched (
@@ -91,7 +91,7 @@ def enrich(row):
 
 def main():
     try:
-        conn = psycopg2.connect(**DB)
+        conn = connect()
     except Exception as e:
         print("Connexion PostgreSQL impossible. 'docker compose up -d' est-il lance ?")
         print("Erreur :", e)
