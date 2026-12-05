@@ -111,3 +111,28 @@ Local d'abord (décision du 2026-12-05). Cible Phase C : **Neon** (PostgreSQL cl
 ## 🔐 Sécurité
 
 Surfaces d'entrée, menaces (MMSI faux, vitesse impossible, téléportation, JSON malformé) et plan Red/Blue : voir `docs/SECURITY.md`. Aucun secret dans le code ni dans Git (`.env` ignoré, aucun mot de passe en dur hors base locale de développement).
+## 🤝 Workflow Git (équipe)
+
+- `main` est protégé par convention : **jamais de push direct**, uniquement via Pull Request.
+- Une branche par sujet : `feat/…`, `fix/…`, `refactor/…`, `sec/…` (cybersécurité), `docs/…`.
+- Commits : `feat:`, `fix:`, `refactor:`, `test:`, `docs:`, `sec:`.
+- Avant de travailler : `git pull --rebase origin main`.
+- Chaque PR est relue par un autre membre et indique **comment elle a été testée**.
+- Jamais de secret dans Git : `.env` est ignoré, seul `.env.example` (valeurs fictives) est versionné.
+
+## 🧾 Backlog (revue du 2026-12-05)
+
+| Priorité | Sujet | Détail |
+|---|---|---|
+| 🔴 | Secrets | Mot de passe de dev par défaut dans `db_config.py` et `docker-compose.yml` ; port 5433 exposé sur toutes les interfaces → passer par `.env` et `127.0.0.1:5433` |
+| 🔴 | Tests | Aucun test de données invalides : vérifier que la quarantaine se remplit (0 rejet à ce jour) |
+| 🟠 | Backfill | DAG en `catchup=False`, tâches non paramétrées par heure → rendre le traitement par partition (`data_interval`) pour rejouer l'historique après un changement de contrat |
+| 🟠 | Airflow | Config hors dépôt (`Documents/airflow` + override) → versionner un `docker-compose.airflow.yml` reproductible |
+| 🟠 | Source AIS | Lire les conditions d'utilisation d'Open Waters AIS ; conserver une archive Bronze + un mode replay |
+| 🟡 | Contrat | Règles de transformation encore codées dans `transform.py` ; vérifier le traitement de `Cog = 360` |
+| 🟡 | Bonus | Page de contrôle du contrat, Control Center, Red Team Lab |
+
+## 📚 Crédits
+
+- Positions AIS : Open Waters AIS (voir le champ `attribution` conservé en Bronze).
+- Météo : données Open-Meteo.com.
