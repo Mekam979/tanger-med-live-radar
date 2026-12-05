@@ -1,1 +1,176 @@
-# TODO: Define the event contract in the contract implementation step.
+# ============================================================
+# Contrat de donnees dynamique - Tanger Med Live Radar - v1
+# ------------------------------------------------------------
+# Source : Open Waters AIS, WebSocket wss://ais.openwaters.io/v1/stream
+# Ce fichier decrit les evenements REELS observes dans Bronze
+# (verifie sur des evenements collectes le 2026-12-05).
+#
+# Principe (contrat dynamique) :
+# - validate() (etape 3) lit CE fichier, aucun regle ecrite en dur dans le code.
+# - Ajouter une colonne ici = le pipeline s'adapte sans toucher au code.
+# - Un champ recu mais absent de ce contrat = schema drift -> quarantaine.
+# - Un champ obligatoire manquant ou une regle violee -> quarantaine.
+#   La quarantaine n'est JAMAIS un crash : l'evenement est mis de cote, avec sa raison.
+# ============================================================
+
+version: 1
+source: openwaters_ais_websocket
+event_type: event
+
+# Reference du port pour les transformations (etape 5)
+port_reference:
+  name: Tanger Med
+  locode: MAPTM
+  lat: 35.895
+  lon: -5.502
+
+# Zone surveillee (bbox de l'abonnement WebSocket)
+zone:
+  min_lat: 35.7
+  min_lon: -6.2
+  max_lat: 36.0
+  max_lon: -5.3
+
+# ------------------------------------------------------------
+# 1) Champs de l'ENVELOPPE (niveau racine de chaque evenement)
+# ------------------------------------------------------------
+envelope:
+  - name: type
+    type: string
+    required: true
+    allowed: ["event"]            # les autres types (welcome...) ne sont pas stockes
+  - name: id
+    type: string
+    required: true                # identifiant unique de l'evenement (deduplication)
+  - name: time
+    type: timestamp               # ISO 8601 UTC, ex. 2026-12-05T00:13:27Z
+    required: true
+    silver_name: event_time
+  - name: source
+    type: string
+    required: true                # ex. aishub, aisstream
+  - name: license
+    type: string
+    required: true                # attribution obligatoire : on garde la trace
+  - name: attribution
+    type: string
+    required: true
+  - name: station
+    type: string
+    required: false
+  - name: channel
+    type: string
+    required: false
+  - name: synthesized
+    type: boolean
+    required: false               # true = evenement decode/recompose par l'agregateur
+  - name: nmea
+    type: list                    # phrase(s) AIS brute(s) : la preuve Bronze
+    required: true
+  - name: mmsi
+    type: integer                 # ATTENTION : entier, pas string (ex. 538007387)
+    required: true
+    rule: "100000000 <= mmsi <= 999999999"   # un MMSI fait toujours 9 chiffres
+    silver_name: mmsi
+  - name: msg_type
+    type: string
+    required: true                # ex. PositionReport
+    silver_name: msg_type
+  - name: lat
+    type: float
+    required: true
+    rule: "-90 <= lat <= 90"
+    silver_name: lat
+  - name: lon
+    type: float
+    required: true
+    rule: "-180 <= lon <= 180"
+    silver_name: lon
+
+# ------------------------------------------------------------
+# 2) Champs du MESSAGE (evenements de type PositionReport)
+# ------------------------------------------------------------
+message_position:
+  - name: Valid
+    type: boolean
+    required: true
+    rule: "Valid == true"         # false = position non fiable -> quarantaine
+  - name: Latitude
+    type: float
+    required: true
+    rule: "-90 <= Latitude <= 90" # doit correspondre a lat de l'enveloppe
+  - name: Longitude
+    type: float
+    required: true
+    rule: "-180 <= Longitude <= 180"
+  - name: Sog
+    type: float
+    required: true
+    rule: "0 <= Sog <= 60"        # vitesse en knots ; au-dela = impossible dans le detroit
+    silver_name: sog_knots
+  - name: Cog
+    type: float
+    required: true
+    rule: "0 <= Cog <= 360"       # cap sur le fond, en degres
+    silver_name: cog_deg
+  - name: TrueHeading
+    type: integer
+    required: false
+    # PIEGE AIS : 511 = "non disponible" -> Silver doit mettre NULL, pas 511 degres
+    rule: "0 <= TrueHeading <= 359 or TrueHeading == 511"
+    silver_name: heading_deg
+  - name: NavigationalStatus
+    type: integer
+    required: true
+    rule: "0 <= NavigationalStatus <= 15"   # 0=en route moteur, 1=ancre, 5=mouille...
+    silver_name: nav_status
+  - name: Timestamp
+    type: integer
+    required: true
+    # Seconde dans la minute UTC : 0-59. PIEGE AIS : 60 = "non disponible"
+    # (meme famille que TrueHeading=511) -> accepte par le contrat, ignore en Silver.
+    rule: "0 <= Timestamp <= 60"
+  # Champs techniques AIS, toujours presents dans les messages observes.
+  # Aucune regle metier : ils sont declares pour ne pas etre traites
+  # comme des champs inconnus (schema drift).
+  - { name: MessageID,                 type: integer, required: true }
+  - { name: UserID,                    type: integer, required: true }   # = mmsi
+  - { name: RepeatIndicator,           type: integer, required: false }
+  - { name: PositionAccuracy,          type: boolean, required: false }
+  - { name: RateOfTurn,                type: float,   required: false }
+  - { name: SpecialManoeuvreIndicator, type: integer, required: false }
+  - { name: Spare,                     type: integer, required: false }
+  - { name: Raim,                      type: boolean, required: false }
+  - { name: CommunicationState,        type: integer, required: false }
+
+# ------------------------------------------------------------
+# 3) Champs STATIQUES (autres messages / snapshot REST)
+#    Optionnels : un bateau emet sa position toutes les secondes,
+#    mais son nom / sa destination seulement de temps en temps.
+# ------------------------------------------------------------
+static_fields:
+  - { name: name,        type: string,  required: false, silver_name: ship_name }
+  - { name: destination, type: string,  required: false, silver_name: destination }
+  - { name: eta,         type: string,  required: false, silver_name: eta }
+  - { name: imo,         type: integer, required: false, silver_name: imo }
+  - { name: callsign,    type: string,  required: false, silver_name: callsign }
+  - { name: flag,        type: string,  required: false, silver_name: flag }
+  - { name: length,      type: float,   required: false, silver_name: length_m }
+  - { name: beam,        type: float,   required: false, silver_name: beam_m }
+  - { name: draught,     type: float,   required: false, silver_name: draught_m }
+
+# ------------------------------------------------------------
+# 4) Transformations declarees (appliquees a l'etape 5, pas ici)
+# ------------------------------------------------------------
+transformations:
+  speed_kmh: "sog_knots * 1.852"
+  distance_to_port_km: "haversine(lat, lon, port_reference.lat, port_reference.lon)"
+
+# ------------------------------------------------------------
+# 5) Politique de quarantaine
+# ------------------------------------------------------------
+quarantine:
+  on_missing_required: true
+  on_rule_violation: true
+  on_unknown_field: true          # schema drift : champ nouveau non declare -> quarantaine + alerte
+  keep_reason: true               # chaque evenement en quarantaine garde sa raison exacte
