@@ -50,5 +50,11 @@ with DAG(
         task_id="build_gold",
         bash_command=f"python {PROJECT}/gold.py",
     )
+    weather = BashOperator(
+        task_id="fetch_weather",
+        bash_command=f"python {PROJECT}/weather.py",
+    )
 
     validate >> load >> transform >> gold
+    # fetch_weather is INDEPENDENT (external source): it runs in parallel,
+    # it does not wait for the AIS chain and the chain does not wait for it.
