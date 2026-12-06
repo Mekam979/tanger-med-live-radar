@@ -33,6 +33,11 @@ services:
       AIRFLOW_DAG_ID: ${AIRFLOW_DAG_ID:-tanger_med_pipeline}
       AIRFLOW_USERNAME: ${AIRFLOW_ADMIN_USERNAME:-}
       AIRFLOW_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD:-}
+      PIPELINE_PROJECT_DIR: /app/project
+    volumes:
+      - ./consumer:/app/project/consumer:ro
+      - ./contracts:/app/project/contracts:ro
+      - ./data:/app/project/data
     depends_on:
       warehouse:
         condition: service_healthy

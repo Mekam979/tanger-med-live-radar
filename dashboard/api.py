@@ -1,13 +1,22 @@
 import base64
 import logging
 import os
+import re
+import subprocess
+import sys
+import threading
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date as Date
 from datetime import datetime, timezone
+from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
 import psycopg2
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, status
+from pydantic import BaseModel, Field
 
 from consumer.db_config import connect
 
@@ -17,6 +26,27 @@ AIRFLOW_API_URL = os.environ.get(
     "AIRFLOW_API_URL", "http://host.docker.internal:8081/api/v1"
 ).rstrip("/")
 AIRFLOW_DAG_ID = os.environ.get("AIRFLOW_DAG_ID", "tanger_med_pipeline")
+PIPELINE_PROJECT_DIR = Path(
+    os.environ.get("PIPELINE_PROJECT_DIR", Path(__file__).resolve().parents[1])
+)
+PIPELINE_SCRIPTS = {
+    "validate": "validate.py",
+    "record_metrics": "record_metrics.py",
+    "load_silver": "load_silver.py",
+    "transform": "transform.py",
+    "gold": "gold.py",
+}
+PIPELINE_JOB_TIMEOUT_SECONDS = 600
+PIPELINE_LOG_LIMIT = 30_000
+_pipeline_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pipeline")
+_pipeline_lock = threading.Lock()
+_pipeline_jobs = {}
+_active_pipeline_job_id = None
+
+
+class PartitionRequest(BaseModel):
+    date: Date
+    hour: int = Field(ge=0, le=23)
 
 
 class AirflowAPIError(Exception):
@@ -184,10 +214,44 @@ def dashboard_data():
         "pipeline": {
             "schedule": "Hourly via Airflow",
             "contract": "Dynamic YAML contract with quarantine",
-            "processing": "Idempotent writes; each run rescans Bronze partitions",
+            "processing": "Partitioned processing with idempotent event_id writes",
             "stages": pipeline_stages,
         },
     }
+
+
+@app.get("/api/pipeline/metrics")
+def pipeline_metrics(limit: int = Query(default=20, ge=1, le=100)):
+    try:
+        conn = connect()
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute("SELECT to_regclass('public.pipeline_run_metrics');")
+                if cursor.fetchone()[0] is None:
+                    return {"initialized": False, "metrics": []}
+                cursor.execute(
+                    """
+                    SELECT id, recorded_at, partition_date, partition_hour,
+                           rows_read, valid_rows, quarantined_rows, quality_score
+                    FROM pipeline_run_metrics
+                    ORDER BY recorded_at DESC, id DESC
+                    LIMIT %s;
+                    """,
+                    (limit,),
+                )
+                columns = [column[0] for column in cursor.description]
+                metrics = [
+                    dict(zip(columns, row)) for row in cursor.fetchall()
+                ]
+        finally:
+            conn.close()
+    except psycopg2.Error as exc:
+        logger.exception("Pipeline metrics query failed")
+        raise HTTPException(
+            status_code=503,
+            detail="Could not read pipeline metrics from PostgreSQL",
+        ) from exc
+    return {"initialized": True, "metrics": metrics}
 
 
 @app.get("/api/airflow/runs")
@@ -260,3 +324,234 @@ def airflow_task_logs(
         "content": content,
         "truncated": truncated,
     }
+
+
+def _append_job_log(job_id, text):
+    with _pipeline_lock:
+        job = _pipeline_jobs[job_id]
+        job["logs"] = (job["logs"] + text)[-PIPELINE_LOG_LIMIT:]
+
+
+def _run_pipeline_step(job_id, step_name, script_name, partition):
+    command = [
+        sys.executable,
+        str(PIPELINE_PROJECT_DIR / "consumer" / script_name),
+        "--date",
+        partition.date.isoformat(),
+        "--hour",
+        f"{partition.hour:02d}",
+    ]
+    with _pipeline_lock:
+        job = _pipeline_jobs[job_id]
+        job["current_step"] = step_name
+        job["steps"].append(
+            {"name": step_name, "status": "running", "exit_code": None, "output": ""}
+        )
+    _append_job_log(job_id, f"$ {' '.join(command)}\n")
+
+    try:
+        completed = subprocess.run(
+            command,
+            cwd=str(PIPELINE_PROJECT_DIR),
+            capture_output=True,
+            text=True,
+            timeout=PIPELINE_JOB_TIMEOUT_SECONDS,
+            check=False,
+        )
+        output = "\n".join(
+            part for part in (completed.stdout, completed.stderr) if part
+        ).strip()
+    except subprocess.TimeoutExpired as exc:
+        output = "\n".join(
+            part
+            for part in (str(exc.stdout or ""), str(exc.stderr or ""))
+            if part
+        ).strip()
+        with _pipeline_lock:
+            step = _pipeline_jobs[job_id]["steps"][-1]
+            step.update(status="failed", output=output)
+        if output:
+            _append_job_log(job_id, output + "\n")
+        raise RuntimeError(
+            f"{step_name} exceeded the {PIPELINE_JOB_TIMEOUT_SECONDS}-second timeout."
+        ) from exc
+    except OSError as exc:
+        with _pipeline_lock:
+            step = _pipeline_jobs[job_id]["steps"][-1]
+            step.update(status="failed", output=str(exc))
+        _append_job_log(job_id, f"ERROR: {exc}\n")
+        raise RuntimeError(f"Could not start {step_name}.") from exc
+
+    with _pipeline_lock:
+        step = _pipeline_jobs[job_id]["steps"][-1]
+        command_failed = (
+            completed.returncode != 0
+            or "Connexion PostgreSQL impossible" in output
+        )
+        step.update(
+            status="failed" if command_failed else "succeeded",
+            exit_code=completed.returncode,
+            output=output[-PIPELINE_LOG_LIMIT:],
+        )
+    if output:
+        _append_job_log(job_id, output + "\n")
+    if completed.returncode != 0:
+        raise RuntimeError(f"{step_name} exited with code {completed.returncode}.")
+    if "Connexion PostgreSQL impossible" in output:
+        raise RuntimeError(f"{step_name} reported that PostgreSQL is unavailable.")
+    return output
+
+
+def _execute_pipeline_job(job_id, mode, partition):
+    global _active_pipeline_job_id
+    with _pipeline_lock:
+        _pipeline_jobs[job_id]["state"] = "running"
+
+    try:
+        if mode == "backfill":
+            step_names = [
+                ("Validate Bronze → Silver", PIPELINE_SCRIPTS["validate"]),
+                ("Record pipeline quality metrics", PIPELINE_SCRIPTS["record_metrics"]),
+                ("Load Silver to PostgreSQL", PIPELINE_SCRIPTS["load_silver"]),
+                ("Enrich Silver", PIPELINE_SCRIPTS["transform"]),
+                ("Refresh Gold", PIPELINE_SCRIPTS["gold"]),
+            ]
+            for step_name, script_name in step_names:
+                _run_pipeline_step(job_id, step_name, script_name, partition)
+            result = {
+                "message": (
+                    f"Pipeline completed for {partition.date.isoformat()} "
+                    f"hour {partition.hour:02d} UTC."
+                )
+            }
+        elif mode == "idempotence":
+            script_name = PIPELINE_SCRIPTS["load_silver"]
+            first_output = _run_pipeline_step(
+                job_id, "First Silver load", script_name, partition
+            )
+            second_output = _run_pipeline_step(
+                job_id, "Repeat Silver load", script_name, partition
+            )
+            first_count = re.search(
+                r"Nouvelles lignes inserees\s*:\s*(\d+)", first_output, re.IGNORECASE
+            )
+            second_count = re.search(
+                r"Nouvelles lignes inserees\s*:\s*(\d+)",
+                second_output,
+                re.IGNORECASE,
+            )
+            if not first_count or not second_count:
+                raise RuntimeError(
+                    "Could not read the inserted-row count from load_silver.py output."
+                )
+            result = {
+                "first_inserted": int(first_count.group(1)),
+                "second_inserted": int(second_count.group(1)),
+                "idempotent": int(second_count.group(1)) == 0,
+            }
+        else:
+            raise RuntimeError("Unknown pipeline operation.")
+
+        with _pipeline_lock:
+            job = _pipeline_jobs[job_id]
+            job.update(state="succeeded", current_step=None, result=result)
+    except Exception as exc:
+        logger.exception("Pipeline job %s failed during %s", job_id, mode)
+        with _pipeline_lock:
+            job = _pipeline_jobs[job_id]
+            job.update(state="failed", current_step=None, error=str(exc))
+        _append_job_log(job_id, f"ERROR: {exc}\n")
+    finally:
+        with _pipeline_lock:
+            if _active_pipeline_job_id == job_id:
+                _active_pipeline_job_id = None
+
+
+def _pipeline_job_snapshot(job_id):
+    with _pipeline_lock:
+        job = _pipeline_jobs.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="Pipeline job not found.")
+        return {
+            **job,
+            "steps": [dict(step) for step in job["steps"]],
+        }
+
+
+def _require_partition_file(mode, request):
+    date_part = f"date={request.date.isoformat()}"
+    hour_part = f"hour={request.hour:02d}"
+    file_name = "silver.jsonl" if mode == "idempotence" else "events.jsonl"
+    layer = "silver" if mode == "idempotence" else "bronze"
+    partition_file = (
+        PIPELINE_PROJECT_DIR / "data" / layer / date_part / hour_part / file_name
+    )
+    if not partition_file.is_file():
+        raise HTTPException(
+            status_code=404,
+            detail=f"No {layer.title()} file exists for this UTC partition.",
+        )
+
+
+def _start_pipeline_job(mode, request):
+    global _active_pipeline_job_id
+    _require_partition_file(mode, request)
+    with _pipeline_lock:
+        if _active_pipeline_job_id is not None:
+            active_job = _pipeline_jobs.get(_active_pipeline_job_id, {})
+            if active_job.get("state") in {"queued", "running"}:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Another pipeline operation is already running.",
+                )
+        job_id = uuid.uuid4().hex
+        _pipeline_jobs[job_id] = {
+            "job_id": job_id,
+            "operation": mode,
+            "date": request.date.isoformat(),
+            "hour": request.hour,
+            "state": "queued",
+            "current_step": None,
+            "steps": [],
+            "logs": "",
+            "result": None,
+            "error": None,
+        }
+        _active_pipeline_job_id = job_id
+    try:
+        _pipeline_executor.submit(
+            _execute_pipeline_job,
+            job_id,
+            mode,
+            request,
+        )
+    except RuntimeError as exc:
+        with _pipeline_lock:
+            _pipeline_jobs[job_id].update(state="failed", error="Could not queue job.")
+            _active_pipeline_job_id = None
+        logger.exception("Could not queue pipeline job %s", job_id)
+        raise HTTPException(
+            status_code=503, detail="Could not queue pipeline operation."
+        ) from exc
+    return _pipeline_job_snapshot(job_id)
+
+
+@app.post(
+    "/api/pipeline/backfill",
+    status_code=status.HTTP_202_ACCEPTED,
+)
+def start_partition_backfill(request: PartitionRequest):
+    return _start_pipeline_job("backfill", request)
+
+
+@app.post(
+    "/api/pipeline/idempotence",
+    status_code=status.HTTP_202_ACCEPTED,
+)
+def start_idempotence_check(request: PartitionRequest):
+    return _start_pipeline_job("idempotence", request)
+
+
+@app.get("/api/pipeline/jobs/{job_id}")
+def get_pipeline_job(job_id: str):
+    return _pipeline_job_snapshot(job_id)

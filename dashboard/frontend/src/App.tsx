@@ -11,7 +11,9 @@ import type {
   AirflowTaskInstance,
   AirflowTaskLog,
   HourlyTraffic,
+  PipelineJob,
   PipelineInfo,
+  PipelineRunMetric,
   Vessel,
   WeatherObservation,
   ZoneSummary,
@@ -323,7 +325,7 @@ function PipelinePanel({ pipeline }: { pipeline: PipelineInfo }) {
         })}
       </div>
       <p className="pipeline-note">
-        Output availability is based on stored database rows; Airflow task-run status is not connected here.
+        Output availability is based on stored database rows; scheduled run status and logs are shown below.
       </p>
     </article>
   );
@@ -333,16 +335,158 @@ function airflowStateClass(state: string | null | undefined): string {
   return (state ?? "unknown").toLowerCase().replace(/[^a-z0-9_-]/g, "");
 }
 
-async function fetchAirflowJson<T>(
+async function fetchApiJson<T>(
   url: string,
   signal: AbortSignal,
 ): Promise<T> {
   const response = await fetch(url, { signal });
   if (!response.ok) {
     const body = await response.json().catch(() => null);
-    throw new Error(body?.detail ?? `Airflow request failed (${response.status}).`);
+    throw new Error(body?.detail ?? `API request failed (${response.status}).`);
   }
   return (await response.json()) as T;
+}
+
+function PipelineMetricsPanel() {
+  const [metrics, setMetrics] = useState<PipelineRunMetric[]>([]);
+  const [initialized, setInitialized] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [refreshKey, setRefreshKey] = useState(0);
+
+  useEffect(() => {
+    const timer = window.setInterval(
+      () => setRefreshKey((current) => current + 1),
+      30_000,
+    );
+    return () => window.clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setLoading(true);
+    void fetchApiJson<{ initialized: boolean; metrics: PipelineRunMetric[] }>(
+      "/api/pipeline/metrics?limit=20",
+      controller.signal,
+    )
+      .then((response) => {
+        setInitialized(response.initialized);
+        setMetrics(response.metrics);
+        setError(null);
+      })
+      .catch((reason: unknown) => {
+        if (controller.signal.aborted) return;
+        setError(
+          reason instanceof Error ? reason.message : "Could not load pipeline metrics.",
+        );
+        setMetrics([]);
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false);
+      });
+    return () => controller.abort();
+  }, [refreshKey]);
+
+  const latest = metrics[0];
+  return (
+    <article className="panel pipeline-metrics-panel">
+      <div className="panel-heading">
+        <div>
+          <div className="eyebrow">DATA QUALITY · VALIDATION</div>
+          <h2>Pipeline run metrics</h2>
+        </div>
+        <button
+          className="refresh-button"
+          type="button"
+          onClick={() => setRefreshKey((current) => current + 1)}
+          disabled={loading}
+        >
+          <span className={loading ? "refresh-icon refresh-icon--loading" : "refresh-icon"}>↻</span>
+          Refresh
+        </button>
+      </div>
+
+      {error ? (
+        <div className="airflow-message airflow-message--error" role="status">
+          <strong>Pipeline metrics unavailable</strong>
+          <span>{error}</span>
+        </div>
+      ) : (
+        <>
+          {latest ? (
+            <div className="pipeline-metrics-kpis">
+              <div className="pipeline-metric">
+                <span>Quality score</span>
+                <strong>
+                  {latest.quality_score === null
+                    ? "—"
+                    : `${latest.quality_score.toFixed(2)}/100`}
+                </strong>
+              </div>
+              <div className="pipeline-metric">
+                <span>Rows read</span>
+                <strong>{latest.rows_read.toLocaleString()}</strong>
+              </div>
+              <div className="pipeline-metric">
+                <span>Valid</span>
+                <strong>{latest.valid_rows.toLocaleString()}</strong>
+              </div>
+              <div className="pipeline-metric">
+                <span>Quarantined</span>
+                <strong>{latest.quarantined_rows.toLocaleString()}</strong>
+              </div>
+            </div>
+          ) : (
+            <div className="pipeline-metrics-empty" role="status">
+              {loading
+                ? "Loading pipeline metrics…"
+                : initialized
+                  ? "No pipeline runs recorded yet."
+                  : "Metrics will appear after the first pipeline validation run."}
+            </div>
+          )}
+
+          {!!metrics.length && (
+            <div className="table-scroll">
+              <table className="pipeline-metrics-table">
+                <thead>
+                  <tr>
+                    <th>Recorded</th>
+                    <th>Partition UTC</th>
+                    <th>Read</th>
+                    <th>Valid</th>
+                    <th>Quarantine</th>
+                    <th>Score</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {metrics.map((metric) => (
+                    <tr key={metric.id}>
+                      <td>{formatTime(metric.recorded_at)}</td>
+                      <td>
+                        {metric.partition_date} · {String(metric.partition_hour).padStart(2, "0")}:00
+                      </td>
+                      <td>{metric.rows_read.toLocaleString()}</td>
+                      <td>{metric.valid_rows.toLocaleString()}</td>
+                      <td>{metric.quarantined_rows.toLocaleString()}</td>
+                      <td>
+                        {metric.quality_score === null
+                          ? "—"
+                          : `${metric.quality_score.toFixed(2)}/100`}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </>
+      )}
+      <p className="pipeline-note">
+        Quality score = valid rows ÷ rows read × 100. Empty partitions have no score.
+      </p>
+    </article>
+  );
 }
 
 function AirflowLogsPanel() {
@@ -370,7 +514,7 @@ function AirflowLogsPanel() {
   useEffect(() => {
     const controller = new AbortController();
     setLoadingRuns(true);
-    void fetchAirflowJson<{ runs: AirflowDagRun[] }>(
+    void fetchApiJson<{ runs: AirflowDagRun[] }>(
       "/api/airflow/runs",
       controller.signal,
     )
@@ -407,7 +551,7 @@ function AirflowLogsPanel() {
 
     const controller = new AbortController();
     setLoadingTasks(true);
-    void fetchAirflowJson<{ tasks: AirflowTaskInstance[] }>(
+    void fetchApiJson<{ tasks: AirflowTaskInstance[] }>(
       `/api/airflow/runs/${encodeURIComponent(selectedRunId)}/tasks`,
       controller.signal,
     )
@@ -446,7 +590,7 @@ function AirflowLogsPanel() {
     const controller = new AbortController();
     setLoadingLog(true);
     const query = new URLSearchParams({ try_number: String(tryNumber) });
-    void fetchAirflowJson<AirflowTaskLog>(
+    void fetchApiJson<AirflowTaskLog>(
       `/api/airflow/runs/${encodeURIComponent(selectedRunId)}/tasks/${encodeURIComponent(selectedTaskId)}/logs?${query}`,
       controller.signal,
     )
@@ -581,8 +725,207 @@ function AirflowLogsPanel() {
   );
 }
 
+function PipelineControls({
+  jobId,
+  onJobIdChange,
+}: {
+  jobId: string | null;
+  onJobIdChange: (jobId: string | null) => void;
+}) {
+  const [partitionDate, setPartitionDate] = useState("");
+  const [partitionHour, setPartitionHour] = useState("");
+  const [job, setJob] = useState<PipelineJob | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!jobId) {
+      setJob(null);
+      return;
+    }
+
+    let timeoutId: number | undefined;
+    const controller = new AbortController();
+    const poll = async () => {
+      try {
+        const nextJob = await fetchApiJson<PipelineJob>(
+          `/api/pipeline/jobs/${encodeURIComponent(jobId)}`,
+          controller.signal,
+        );
+        setJob(nextJob);
+        setError(null);
+        if (nextJob.state === "queued" || nextJob.state === "running") {
+          timeoutId = window.setTimeout(() => void poll(), 1000);
+        }
+      } catch (reason) {
+        if (controller.signal.aborted) return;
+        setError(
+          reason instanceof Error ? reason.message : "Could not load pipeline job.",
+        );
+      }
+    };
+
+    void poll();
+    return () => {
+      controller.abort();
+      if (timeoutId !== undefined) window.clearTimeout(timeoutId);
+    };
+  }, [jobId]);
+
+  const startOperation = async (operation: "backfill" | "idempotence") => {
+    if (!partitionDate || partitionHour === "") {
+      setError("Enter both a date and a UTC hour before starting.");
+      return;
+    }
+    const hour = Number(partitionHour);
+    if (!Number.isInteger(hour) || hour < 0 || hour > 23) {
+      setError("UTC hour must be between 0 and 23.");
+      return;
+    }
+
+    const description = operation === "backfill"
+      ? "Run this partition through validation, PostgreSQL, and transform? The final Gold step drops and rebuilds all Gold tables."
+      : "Load this partition twice to verify PostgreSQL idempotence?";
+    if (!window.confirm(description)) return;
+
+    setLoading(true);
+    setError(null);
+    setJob(null);
+    try {
+      const response = await fetch(`/api/pipeline/${operation}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ date: partitionDate, hour }),
+      });
+      if (!response.ok) {
+        const body = await response.json().catch(() => null);
+        throw new Error(body?.detail ?? `Could not start operation (${response.status}).`);
+      }
+      const startedJob = (await response.json()) as PipelineJob;
+      onJobIdChange(startedJob.job_id);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Could not start operation.");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const busy = loading || job?.state === "queued" || job?.state === "running";
+
+  return (
+    <article className="panel pipeline-controls-panel">
+      <div className="panel-heading">
+        <div>
+          <div className="eyebrow">MANUAL OPERATIONS · UTC</div>
+          <h2>Partition controls</h2>
+        </div>
+        <span className="panel-count">Explicit execution</span>
+      </div>
+      <p className="muted-copy pipeline-controls-intro">
+        Choose one existing Bronze partition. Starting a backfill writes to Silver and
+        PostgreSQL, recalculates enriched rows, then drops and rebuilds the global Gold tables.
+        Manual operations appear in these execution logs, not as Airflow DAG runs.
+      </p>
+      <div className="pipeline-controls-form">
+        <label>
+          <span>Date</span>
+          <input
+            type="date"
+            value={partitionDate}
+            onChange={(event) => setPartitionDate(event.target.value)}
+            disabled={busy}
+            required
+          />
+        </label>
+        <label>
+          <span>Hour (UTC)</span>
+          <input
+            type="number"
+            min="0"
+            max="23"
+            step="1"
+            inputMode="numeric"
+            placeholder="00–23"
+            value={partitionHour}
+            onChange={(event) => setPartitionHour(event.target.value)}
+            disabled={busy}
+            required
+          />
+        </label>
+        <div className="pipeline-control-actions">
+          <button
+            className="operation-button operation-button--primary"
+            type="button"
+            onClick={() => void startOperation("backfill")}
+            disabled={busy}
+          >
+            {busy && job?.operation === "backfill" ? "Backfill running…" : "Run backfill"}
+          </button>
+          <button
+            className="operation-button"
+            type="button"
+            onClick={() => void startOperation("idempotence")}
+            disabled={busy}
+          >
+            {busy && job?.operation === "idempotence" ? "Checking…" : "Test idempotence"}
+          </button>
+        </div>
+      </div>
+      <p className="pipeline-note">
+        Idempotence re-runs only <code>load_silver.py</code> twice; expected inserted rows on
+        the second pass: <strong>0</strong>. It requires the partition’s Silver file to exist.
+      </p>
+
+      {error && <div className="operation-message operation-message--error" role="alert">{error}</div>}
+
+      {job && (
+        <section className="pipeline-job" aria-live="polite">
+          <div className="pipeline-job__heading">
+            <div>
+              <strong>{job.operation === "backfill" ? "Partition backfill" : "Idempotence test"}</strong>
+              <span>{job.date} · {String(job.hour).padStart(2, "0")}:00 UTC</span>
+            </div>
+            <span className={`job-state job-state--${job.state}`}>{job.state}</span>
+          </div>
+          {job.current_step && <p className="pipeline-job__progress">Current step: {job.current_step}</p>}
+          {job.error && <div className="operation-message operation-message--error">{job.error}</div>}
+          {job.result?.message && (
+            <div className="operation-message operation-message--success">{job.result.message}</div>
+          )}
+          {job.result?.second_inserted !== undefined && (
+            <div
+              className={`operation-message ${job.result.idempotent ? "operation-message--success" : "operation-message--error"}`}
+            >
+              First load: <strong>{job.result.first_inserted}</strong> new rows · Second load:{" "}
+              <strong>{job.result.second_inserted}</strong> new rows ·{" "}
+              {job.result.idempotent ? "Idempotence verified" : "Idempotence check failed"}
+            </div>
+          )}
+          {!!job.steps.length && (
+            <div className="pipeline-job__steps">
+              {job.steps.map((step, index) => (
+                <div className="pipeline-job-step" key={`${step.name}-${index}`}>
+                  <span className={`job-state job-state--${step.status}`}>{step.status}</span>
+                  <strong>{step.name}</strong>
+                  {step.exit_code !== null && <small>exit {step.exit_code}</small>}
+                </div>
+              ))}
+            </div>
+          )}
+          <details className="pipeline-job__logs" open>
+            <summary>Execution logs</summary>
+            <pre>{job.logs || "Waiting for the operation to start…"}</pre>
+          </details>
+        </section>
+      )}
+    </article>
+  );
+}
+
 export default function App() {
   const [theme, setTheme] = useState<Theme>(getInitialTheme);
+  const [activePage, setActivePage] = useState<"dashboard" | "pipeline">("dashboard");
+  const [pipelineJobId, setPipelineJobId] = useState<string | null>(null);
   const [data, setData] = useState<DashboardData | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -628,8 +971,8 @@ export default function App() {
   }, [theme]);
 
   return (
-    <main className="app-shell">
-      <header className="topbar">
+    <div className="app-shell">
+      <aside className="sidebar">
         <a className="brand" href="/" aria-label="Tanger Med Radar home">
           <span className="brand__mark">TM</span>
           <span>
@@ -637,156 +980,204 @@ export default function App() {
             <small>LIVE MARITIME RADAR</small>
           </span>
         </a>
-        <div className="topbar__right">
-          <span className="live-indicator"><i /> LIVE MONITORING</span>
+        <nav className="sidebar-nav" aria-label="Main navigation">
           <button
-            className="theme-button"
             type="button"
-            aria-label={`Switch to ${theme === "dark" ? "light" : "dark"} mode`}
-            title={`Switch to ${theme === "dark" ? "light" : "dark"} mode`}
-            onClick={() => setTheme((current) => current === "dark" ? "light" : "dark")}
+            className={`sidebar-nav__item${activePage === "dashboard" ? " is-active" : ""}`}
+            aria-current={activePage === "dashboard" ? "page" : undefined}
+            onClick={() => setActivePage("dashboard")}
           >
-            <span aria-hidden="true">{theme === "dark" ? "☀" : "☾"}</span>
-            {theme === "dark" ? "Light" : "Dark"}
+            <span aria-hidden="true">⌖</span>
+            Dashboard
           </button>
-          <button className="refresh-button" onClick={() => void refresh()} disabled={loading}>
-            <span className={loading ? "refresh-icon refresh-icon--loading" : "refresh-icon"}>↻</span>
-            Refresh
+          <button
+            type="button"
+            className={`sidebar-nav__item${activePage === "pipeline" ? " is-active" : ""}`}
+            aria-current={activePage === "pipeline" ? "page" : undefined}
+            onClick={() => setActivePage("pipeline")}
+          >
+            <span aria-hidden="true">◇</span>
+            Pipeline
           </button>
-        </div>
-      </header>
+        </nav>
+        <div className="sidebar-status"><i /> Local monitoring</div>
+      </aside>
 
-      <section className="page-heading">
-        <div>
-          <div className="eyebrow">STRAIT OF GIBRALTAR · MOROCCO</div>
-          <h1>Port operations overview</h1>
-          <p>Vessel activity and marine conditions around Tanger Med.</p>
-        </div>
-        <div className="data-freshness">
-          <span className="data-freshness__dot" />
-          <span>
-            Updated {lastRefresh ? lastRefresh.toLocaleTimeString() : "—"}
-          </span>
-          <span className="data-freshness__separator">·</span>
-          <span>Auto-refresh 60s</span>
-        </div>
-      </section>
+      <main className="app-main">
+        <header className="topbar">
+          <div className="topbar__context">
+            <span className="eyebrow">{activePage === "dashboard" ? "LIVE OPERATIONS" : "DATA PLATFORM"}</span>
+            <strong>{activePage === "dashboard" ? "Dashboard" : "Pipeline control"}</strong>
+          </div>
+          <div className="topbar__right">
+            <button
+              className="theme-button"
+              type="button"
+              aria-label={`Switch to ${theme === "dark" ? "light" : "dark"} mode`}
+              title={`Switch to ${theme === "dark" ? "light" : "dark"} mode`}
+              onClick={() => setTheme((current) => current === "dark" ? "light" : "dark")}
+            >
+              <span aria-hidden="true">{theme === "dark" ? "☀" : "☾"}</span>
+              {theme === "dark" ? "Light" : "Dark"}
+            </button>
+            {activePage === "dashboard" && (
+              <button className="refresh-button" onClick={() => void refresh()} disabled={loading}>
+                <span className={loading ? "refresh-icon refresh-icon--loading" : "refresh-icon"}>↻</span>
+                Refresh
+              </button>
+            )}
+          </div>
+        </header>
 
-      {error && (
-        <div className="error-banner" role="alert">
-          <strong>Dashboard data unavailable</strong>
-          <span>{error}</span>
-        </div>
-      )}
-
-      {loading && !data ? (
-        <div className="loading-panel">Connecting to the radar data service…</div>
-      ) : (
-        <>
-          <section className="metrics-grid" aria-label="Vessel and weather summary">
-            <article className="metric-card">
-              <span className="metric-card__label">Vessels on radar</span>
-              <strong>{data?.vessels.length.toLocaleString() ?? "—"}</strong>
-              <span className="metric-card__note">Latest known position per vessel</span>
-              <span className="metric-card__icon metric-card__icon--blue">⌖</span>
-            </article>
-            <article className="metric-card">
-              <span className="metric-card__label">Average speed</span>
-              <strong>{formatNumber(averageSpeed)} <small>km/h</small></strong>
-              <span className="metric-card__note">Across vessels on radar</span>
-              <span className="metric-card__icon metric-card__icon--green">↗</span>
-            </article>
-            <article className="metric-card">
-              <span className="metric-card__label">Last AIS update</span>
-              <strong className="metric-card__time">{formatTime(latestPosition)}</strong>
-              <span className="metric-card__note">Latest vessel position timestamp</span>
-              <span className="metric-card__icon metric-card__icon--amber">◷</span>
-            </article>
-            <article className="metric-card">
-              <span className="metric-card__label">Marine conditions</span>
-              <strong className="metric-card__condition">
-                {data?.weather?.conditions ?? "No data"}
-              </strong>
-              <span className="metric-card__note">
-                {data?.weather ? `Observed ${formatTime(data.weather.observed_at)}` : "Weather feed"}
-              </span>
-              <span className="metric-card__icon metric-card__icon--violet">≈</span>
-            </article>
-          </section>
-
-          <section className="main-grid">
-            <article className="panel map-panel">
-              <div className="panel-heading">
-                <div>
-                  <div className="eyebrow">LIVE POSITIONS</div>
-                  <h2>Vessel radar</h2>
-                </div>
-                <span className="panel-count">{data?.vessels.length ?? 0} vessels</span>
+        {activePage === "dashboard" ? (
+          <>
+            <section className="page-heading">
+              <div>
+                <div className="eyebrow">STRAIT OF GIBRALTAR · MOROCCO</div>
+                <h1>Port operations overview</h1>
+                <p>Vessel activity and marine conditions around Tanger Med.</p>
               </div>
-              {data?.vessels.length ? (
-                <VesselMap vessels={data.vessels} />
-              ) : (
-                <div className="empty-state map-empty">
-                  <span className="empty-state__icon">⌖</span>
-                  <p>No vessel positions available</p>
-                  <span>Run the AIS pipeline to populate the radar.</span>
-                </div>
-              )}
-            </article>
-
-            <article className="panel zones-panel">
-              <div className="panel-heading">
-                <div>
-                  <div className="eyebrow">OPERATIONAL DISTRIBUTION</div>
-                  <h2>Vessels by zone</h2>
-                </div>
+              <div className="data-freshness">
+                <span className="data-freshness__dot" />
+                <span>Updated {lastRefresh ? lastRefresh.toLocaleTimeString() : "—"}</span>
+                <span className="data-freshness__separator">·</span>
+                <span>Auto-refresh 60s</span>
               </div>
-              <ZonePanel zones={data?.zones ?? []} />
-              <div className="panel-divider" />
-              <div className="panel-heading panel-heading--compact">
-                <div>
-                  <div className="eyebrow">LATEST OBSERVATION</div>
-                  <h2>Marine conditions</h2>
-                </div>
+            </section>
+
+            {error && (
+              <div className="error-banner" role="alert">
+                <strong>Dashboard data unavailable</strong>
+                <span>{error}</span>
               </div>
-              <WeatherCard weather={data?.weather ?? null} />
-            </article>
-          </section>
+            )}
 
-          {data?.pipeline && <PipelinePanel pipeline={data.pipeline} />}
+            {loading && !data ? (
+              <div className="loading-panel">Connecting to the radar data service…</div>
+            ) : (
+              <>
+                <section className="metrics-grid" aria-label="Vessel and weather summary">
+                  <article className="metric-card">
+                    <span className="metric-card__label">Vessels on radar</span>
+                    <strong>{data?.vessels.length.toLocaleString() ?? "—"}</strong>
+                    <span className="metric-card__note">Latest known position per vessel</span>
+                    <span className="metric-card__icon metric-card__icon--blue">⌖</span>
+                  </article>
+                  <article className="metric-card">
+                    <span className="metric-card__label">Average speed</span>
+                    <strong>{formatNumber(averageSpeed)} <small>km/h</small></strong>
+                    <span className="metric-card__note">Across vessels on radar</span>
+                    <span className="metric-card__icon metric-card__icon--green">↗</span>
+                  </article>
+                  <article className="metric-card">
+                    <span className="metric-card__label">Last AIS update</span>
+                    <strong className="metric-card__time">{formatTime(latestPosition)}</strong>
+                    <span className="metric-card__note">Latest vessel position timestamp</span>
+                    <span className="metric-card__icon metric-card__icon--amber">◷</span>
+                  </article>
+                  <article className="metric-card">
+                    <span className="metric-card__label">Marine conditions</span>
+                    <strong className="metric-card__condition">
+                      {data?.weather?.conditions ?? "No data"}
+                    </strong>
+                    <span className="metric-card__note">
+                      {data?.weather ? `Observed ${formatTime(data.weather.observed_at)}` : "Weather feed"}
+                    </span>
+                    <span className="metric-card__icon metric-card__icon--violet">≈</span>
+                  </article>
+                </section>
 
-          <AirflowLogsPanel />
+                <section className="main-grid">
+                  <article className="panel map-panel">
+                    <div className="panel-heading">
+                      <div>
+                        <div className="eyebrow">LIVE POSITIONS</div>
+                        <h2>Vessel radar</h2>
+                      </div>
+                      <span className="panel-count">{data?.vessels.length ?? 0} vessels</span>
+                    </div>
+                    {data?.vessels.length ? (
+                      <VesselMap vessels={data.vessels} />
+                    ) : (
+                      <div className="empty-state map-empty">
+                        <span className="empty-state__icon">⌖</span>
+                        <p>No vessel positions available</p>
+                        <span>Run the AIS pipeline to populate the radar.</span>
+                      </div>
+                    )}
+                  </article>
 
-          <section className="lower-grid">
-            <article className="panel traffic-panel">
-              <div className="panel-heading">
-                <div>
-                  <div className="eyebrow">HISTORICAL ACTIVITY</div>
-                  <h2>Hourly traffic</h2>
-                </div>
-                <span className="panel-count">{data?.traffic.length ?? 0} hours</span>
+                  <article className="panel zones-panel">
+                    <div className="panel-heading">
+                      <div>
+                        <div className="eyebrow">OPERATIONAL DISTRIBUTION</div>
+                        <h2>Vessels by zone</h2>
+                      </div>
+                    </div>
+                    <ZonePanel zones={data?.zones ?? []} />
+                    <div className="panel-divider" />
+                    <div className="panel-heading panel-heading--compact">
+                      <div>
+                        <div className="eyebrow">LATEST OBSERVATION</div>
+                        <h2>Marine conditions</h2>
+                      </div>
+                    </div>
+                    <WeatherCard weather={data?.weather ?? null} />
+                  </article>
+                </section>
+
+                <section className="lower-grid">
+                  <article className="panel traffic-panel">
+                    <div className="panel-heading">
+                      <div>
+                        <div className="eyebrow">HISTORICAL ACTIVITY</div>
+                        <h2>Hourly traffic</h2>
+                      </div>
+                      <span className="panel-count">{data?.traffic.length ?? 0} hours</span>
+                    </div>
+                    <TrafficChart traffic={data?.traffic ?? []} />
+                  </article>
+                  <article className="panel vessel-table-panel">
+                    <div className="panel-heading">
+                      <div>
+                        <div className="eyebrow">FLEET SNAPSHOT</div>
+                        <h2>Latest vessel details</h2>
+                      </div>
+                      <span className="panel-count">Top 10</span>
+                    </div>
+                    <VesselTable vessels={data?.vessels ?? []} />
+                  </article>
+                </section>
+              </>
+            )}
+          </>
+        ) : (
+          <>
+            <section className="page-heading">
+              <div>
+                <div className="eyebrow">ORCHESTRATION · APACHE AIRFLOW</div>
+                <h1>Pipeline operations</h1>
+                <p>Inspect pipeline outputs, run a partition backfill, or verify Silver load idempotence.</p>
               </div>
-              <TrafficChart traffic={data?.traffic ?? []} />
-            </article>
-            <article className="panel vessel-table-panel">
-              <div className="panel-heading">
-                <div>
-                  <div className="eyebrow">FLEET SNAPSHOT</div>
-                  <h2>Latest vessel details</h2>
-                </div>
-                <span className="panel-count">Top 10</span>
-              </div>
-              <VesselTable vessels={data?.vessels ?? []} />
-            </article>
-          </section>
-        </>
-      )}
+            </section>
+            {data?.pipeline && <PipelinePanel pipeline={data.pipeline} />}
+            <PipelineControls
+              jobId={pipelineJobId}
+              onJobIdChange={setPipelineJobId}
+            />
+            <section className="pipeline-monitoring-grid" aria-label="Pipeline monitoring">
+              <PipelineMetricsPanel />
+              <AirflowLogsPanel />
+            </section>
+          </>
+        )}
 
-      <footer className="footer">
-        <span>Tanger Med Live Radar</span>
-        <span>Data: AIS · Open-Meteo · PostgreSQL</span>
-        <span>{data ? `API snapshot ${formatTime(data.updated_at)}` : "Waiting for data"}</span>
-      </footer>
-    </main>
+        <footer className="footer">
+          <span>Tanger Med Live Radar</span>
+          <span>Data: AIS · Open-Meteo · PostgreSQL</span>
+          <span>{data ? `API snapshot ${formatTime(data.updated_at)}` : "Waiting for data"}</span>
+        </footer>
+      </main>
+    </div>
   );
 }

@@ -44,6 +44,17 @@ export interface PipelineInfo {
   stages: PipelineStageMetric[];
 }
 
+export interface PipelineRunMetric {
+  id: number;
+  recorded_at: string;
+  partition_date: string;
+  partition_hour: number;
+  rows_read: number;
+  valid_rows: number;
+  quarantined_rows: number;
+  quality_score: number | null;
+}
+
 export interface AirflowDagRun {
   dag_run_id: string;
   state: string;
@@ -69,6 +80,31 @@ export interface AirflowTaskLog {
   try_number: number;
   content: string;
   truncated: boolean;
+}
+
+export interface PipelineJobStep {
+  name: string;
+  status: "running" | "succeeded" | "failed";
+  exit_code: number | null;
+  output: string;
+}
+
+export interface PipelineJob {
+  job_id: string;
+  operation: "backfill" | "idempotence";
+  date: string;
+  hour: number;
+  state: "queued" | "running" | "succeeded" | "failed";
+  current_step: string | null;
+  steps: PipelineJobStep[];
+  logs: string;
+  result: {
+    message?: string;
+    first_inserted?: number;
+    second_inserted?: number;
+    idempotent?: boolean;
+  } | null;
+  error: string | null;
 }
 
 export interface DashboardData {
