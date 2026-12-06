@@ -3,6 +3,8 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
+dashboard/frontend/node_modules/
+dashboard/frontend/dist/
 airflow/logs/
 data/*
 !data/sample_ais.jsonl

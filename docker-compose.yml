@@ -1,6 +1,5 @@
-# Tanger Med Live Radar - Entrepot PostgreSQL (etape 4)
-# Base SEPAREE de celle d'Airflow : ici on stocke les donnees Silver du projet.
-# Lancement : docker compose up -d   (a la racine du projet)
+# Tanger Med Live Radar - PostgreSQL + dashboard React/FastAPI
+# Lancement complet : docker compose up --build -d   (a la racine du projet)
 # Arret     : docker compose stop    (jamais 'down -v' : ca effacerait les donnees)
 services:
   warehouse:
@@ -11,9 +10,48 @@ services:
       POSTGRES_USER: radar
       POSTGRES_PASSWORD: radar        # mot de passe LOCAL de dev uniquement
     ports:
-      - "5433:5432"                   # 5433 pour ne pas entrer en conflit avec d'autres Postgres
+      - "127.0.0.1:${PGPORT:-5433}:5432" # PostgreSQL local uniquement
     volumes:
       - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U radar -d tanger_med"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  api:
+    build:
+      context: .
+      dockerfile: dashboard/Dockerfile.api
+    environment:
+      PGHOST: warehouse
+      PGPORT: 5432
+      PGDATABASE: tanger_med
+      PGUSER: radar
+      PGPASSWORD: radar
+      AIRFLOW_API_URL: ${AIRFLOW_API_URL:-http://host.docker.internal:8081/api/v1}
+      AIRFLOW_DAG_ID: ${AIRFLOW_DAG_ID:-tanger_med_pipeline}
+      AIRFLOW_USERNAME: ${AIRFLOW_ADMIN_USERNAME:-}
+      AIRFLOW_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD:-}
+      PIPELINE_PROJECT_DIR: /app/project
+    volumes:
+      - ./consumer:/app/project/consumer:ro
+      - ./contracts:/app/project/contracts:ro
+      - ./data:/app/project/data
+    depends_on:
+      warehouse:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8000:8000"
+
+  web:
+    build:
+      context: .
+      dockerfile: dashboard/Dockerfile.web
+    ports:
+      - "127.0.0.1:8501:80"
+    depends_on:
+      - api
 
 volumes:
   pgdata:

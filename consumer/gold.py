@@ -10,17 +10,21 @@ Strategie : FULL REFRESH a chaque run (DROP + CREATE AS).
 
 Prerequis : transform.py deja lance
 Lancement : python consumer/gold.py
+Partition : python consumer/gold.py --date YYYY-MM-DD --hour HH
 """
-import os
 import sys
 
+if __package__:
+    from .partition import parse_partition_args
+else:
+    from partition import parse_partition_args
+
 try:
-    import psycopg2
+    import psycopg2  # noqa: F401
+    from db_config import connect
 except ImportError:
     print("Module 'psycopg2' manquant. Lance : pip install psycopg2-binary")
     sys.exit(1)
-
-DB = dict(host="localhost", port=5433, dbname="tanger_med", user="radar", password="radar")
 
 QUERIES = [
     ("gold_zone_summary", """
@@ -54,9 +58,14 @@ QUERIES = [
 ]
 
 
-def main():
+def main(partition=None):
+    if partition:
+        print(
+            f"Partition {partition.date} heure {partition.hour} demandee; "
+            "Gold est recalcule sur toute la table silver_enriched."
+        )
     try:
-        conn = psycopg2.connect(**DB)
+        conn = connect()
     except Exception as e:
         print("Connexion PostgreSQL impossible. 'docker compose up -d' est-il lance ?")
         print("Erreur :", e)
@@ -78,4 +87,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    main(parse_partition_args())

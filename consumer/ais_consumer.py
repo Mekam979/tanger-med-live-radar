@@ -1,32 +1,29 @@
 """
-Tanger Med Live Radar - Consumer AIS (etape 1)
-Source : Open Waters AIS - WebSocket reel et continu, sans cle API
-  wss://ais.openwaters.io/v1/stream
-Role : ecouter les evenements AIS de la zone Tanger Med et les ecrire
-       BRUTS (sans transformation) dans la zone Bronze, partitionnes par
-       date et par heure : data/bronze/date=YYYY-MM-DD/hour=HH/events.jsonl
+Tanger Med Live Radar - Consumer AIS
 
-Installation : pip install websockets
-Lancement    : python consumer/ais_consumer.py
-Arret        : Ctrl+C
+Live source: Open Waters AIS WebSocket.
+Replay source: newline-delimited AIS JSON events.
 """
+import argparse
 import asyncio
+import importlib.util
 import json
+import math
 import os
-import sys
 from datetime import datetime, timezone
+from pathlib import Path
+from typing import Literal
 
-try:
-    import websockets
-except ImportError:
-    print("Module 'websockets' manquant. Lance : pip install websockets")
-    sys.exit(1)
+if __package__:
+    from .sources import JSONLReplaySource, OpenWatersSource
+else:
+    from sources import JSONLReplaySource, OpenWatersSource
 
 WS_URL = "wss://ais.openwaters.io/v1/stream"
-# Zone Tanger Med : [minLat, minLon, maxLat, maxLon]
 BBOX = [[35.7, -6.2, 36.0, -5.3]]
-BASE_DIR = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "data", "bronze"))
-
+BASE_DIR = os.path.normpath(
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "data", "bronze")
+)
 counter = {"events": 0}
 
 
@@ -40,38 +37,112 @@ def bronze_path(now: datetime) -> str:
     return os.path.join(folder, "events.jsonl")
 
 
-async def consume():
-    while True:  # reconnexion automatique infinie
+def write_event(
+    event, source_kind: Literal["live", "replay", "simulated"], now=None
+):
+    received_at = now or datetime.now(timezone.utc)
+    output_event = dict(event)
+    output_event["ingestion_source"] = source_kind
+    path = bronze_path(received_at)
+    with open(path, "a", encoding="utf-8") as bronze_file:
+        bronze_file.write(
+            json.dumps(output_event, ensure_ascii=False) + "\n"
+        )
+    counter["events"] += 1
+    if counter["events"] % 10 == 0:
+        print(
+            f"[{received_at.strftime('%H:%M:%S')}] "
+            f"{counter['events']} evenements ecrits dans Bronze "
+            f"(dernier : {path})"
+        )
+
+
+async def consume(source=None):
+    source = source or OpenWatersSource(WS_URL, BBOX)
+    if source.kind != "live":
+        async for event in source.events():
+            write_event(event, source.kind)
+        print(f"Replay termine. Total : {counter['events']} evenements sauvegardes.")
+        return
+
+    while True:
         try:
-            print(f"[{datetime.now().strftime('%H:%M:%S')}] Connexion a {WS_URL} ...")
-            async with websockets.connect(WS_URL, open_timeout=15) as ws:
-                await ws.send(json.dumps({"type": "subscribe", "bbox": BBOX}))
-                print("Connecte. Abonnement envoye sur la zone Tanger Med. Ecoute en cours (Ctrl+C pour arreter)...")
-                async for raw in ws:
-                    try:
-                        event = json.loads(raw)
-                    except json.JSONDecodeError:
-                        continue
-                    if event.get("type") != "event":
-                        # message 'welcome' ou autre message de controle : on l'affiche, on ne le stocke pas
-                        print("Message de controle :", event.get("type"), event.get("role", ""))
-                        continue
-                    now = datetime.now(timezone.utc)
-                    path = bronze_path(now)
-                    with open(path, "a", encoding="utf-8") as f:
-                        f.write(json.dumps(event, ensure_ascii=False) + "\n")
-                    counter["events"] += 1
-                    if counter["events"] % 10 == 0:
-                        print(f"[{now.strftime('%H:%M:%S')}] {counter['events']} evenements ecrits dans Bronze (dernier : {path})")
+            async for event in source.events():
+                write_event(event, source.kind)
         except asyncio.CancelledError:
             raise
-        except Exception as e:
-            print(f"Connexion perdue ({type(e).__name__}: {e}). Nouvel essai dans 5 secondes...")
+        except Exception as exc:
+            print(
+                f"Connexion perdue ({type(exc).__name__}: {exc}). "
+                "Nouvel essai dans 5 secondes..."
+            )
             await asyncio.sleep(5)
 
 
-if __name__ == "__main__":
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Write live AIS events or replay a JSONL file into Bronze."
+    )
+    parser.add_argument(
+        "--replay",
+        type=Path,
+        help="Replay AIS events from a JSONL file instead of the live WebSocket.",
+    )
+    parser.add_argument(
+        "--speed",
+        type=float,
+        help="Replay speed multiplier (0 means no pacing; default: 1).",
+    )
+    parser.add_argument(
+        "--source",
+        choices=("live", "replay", "simulated"),
+        help="Ingestion provenance; replay files default to 'replay'.",
+    )
+    args = parser.parse_args(argv)
+
+    if args.speed is not None and (
+        not math.isfinite(args.speed) or args.speed < 0
+    ):
+        parser.error("--speed must be a finite number greater than or equal to 0")
+
+    if args.replay is None:
+        if args.speed is not None:
+            parser.error("--speed can only be used with --replay")
+        if args.source not in (None, "live"):
+            parser.error("--source replay/simulated requires --replay")
+        if importlib.util.find_spec("websockets") is None:
+            parser.error("Module 'websockets' manquant. Lance : pip install websockets")
+        args.source = "live"
+        args.speed = 1.0
+        return args
+
+    if not args.replay.is_file():
+        parser.error(f"Replay file does not exist: {args.replay}")
+    if args.source == "live":
+        parser.error("--source live cannot be combined with --replay")
+    args.source = args.source or "replay"
+    args.speed = 1.0 if args.speed is None else args.speed
+    return args
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    if args.replay is None:
+        source = OpenWatersSource(WS_URL, BBOX)
+    else:
+        source = JSONLReplaySource(
+            args.replay,
+            speed=args.speed,
+            kind=args.source,
+        )
     try:
-        asyncio.run(consume())
+        asyncio.run(consume(source))
     except KeyboardInterrupt:
-        print(f"\nArret demande. Total : {counter['events']} evenements sauvegardes dans data/bronze/")
+        print(
+            f"\nArret demande. Total : {counter['events']} evenements "
+            "sauvegardes dans data/bronze/"
+        )
+
+
+if __name__ == "__main__":
+    main()
