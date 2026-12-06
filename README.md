@@ -32,7 +32,7 @@ Open Waters AIS (WebSocket, anonyme) ──► consumer/ais_consumer.py
                                               ▼
                               Bronze : data/bronze/date=…/hour=…/events.jsonl
                                               │
-Airflow (DAG horaire) :   validate ──► load ──► transform ──► gold
+Airflow (DAG horaire) :   validate ──► record_metrics ──► load ──► transform ──► gold
                              │            │          │           │
    contracts/contract.yaml ──┘            ▼          ▼           ▼
    (règles, jamais de code)     PostgreSQL : silver_positions → silver_enriched → gold_*
@@ -42,25 +42,34 @@ Airflow (DAG horaire) :   validate ──► load ──► transform ──► 
 Open-Meteo (Forecast + Marine, sans clé) ──► consumer/weather.py ──► weather_observations
         (tâche DAG indépendante, en parallèle de la chaîne AIS)
 
-Dashboard React ──► FastAPI ──► PostgreSQL : Gold + météo, carte, KPI, zones, conditions, métriques des sorties pipeline
+Dashboard React ──► FastAPI ──► PostgreSQL : Gold + météo + métriques qualité des runs
 ```
 
-Le panneau **Pipeline overview** affiche le calendrier Airflow, le contrat dynamique, les propriétés d'idempotence/backfill et le nombre de lignes disponibles dans les tables Silver, enrichies, Gold et météo. Il indique la présence des sorties en base, pas le statut d'exécution des tâches Airflow.
+Le panneau **Pipeline overview** affiche le calendrier Airflow, le contrat dynamique, les propriétés d'idempotence/backfill et le nombre de lignes disponibles dans les tables Silver, enrichies, Gold et météo. Il indique la présence des sorties en base, pas le statut d'exécution des tâches Airflow. La page Pipeline affiche aussi les métriques qualité par partition et les logs des tâches Airflow.
 
 ## 🧩 Choix de conception (défendables en soutenance)
 
 - **Source** : AISStream ferme le 31/12/2026 et ne crée plus de clés → remplacé par **Open Waters AIS** (anonyme, sans clé), vérifié en direct (WebSocket + REST, ~100 bateaux sur la zone).
-- **Contrat dynamique** : toutes les règles vivent dans `contract.yaml` (types, plages, champs requis). `validate.py` n'a **aucune règle codée en dur** : changer le contrat change la validation sans toucher au code. Un champ inconnu ou une règle violée part en **quarantaine avec motif** — jamais de crash.
+- **Contrat dynamique v3** : les règles de validation, les champs autorisés et les paramètres numériques de transformation vivent dans `contract.yaml`. Un nouveau champ avec `silver_name` est validé sans ajouter de branche dédiée et conservé dans `contract_fields`; les événements Silver portent aussi `contract_version` et `ingestion_source`.
 - **Sentinelles AIS** gérées par le contrat : `TrueHeading = 511` et `Timestamp = 60` signifient « non disponible » → `NULL` en Silver, pas un rejet.
-- **Idempotence partout** : `event_id` clé primaire + `ON CONFLICT DO NOTHING / DO UPDATE`. Relancer n'importe quel script ne crée **aucun doublon** (prouvé : 2ᵉ run de chargement = 0 ligne ajoutée).
-- **Backfill par conception** : chaque run rescane **toutes** les partitions Bronze ; une heure manquée est rattrapée automatiquement par le run suivant.
+- **Idempotence SQL** : `event_id` clé primaire + `ON CONFLICT DO UPDATE` limité aux métadonnées du contrat; le second chargement PostgreSQL doit annoncer `0` nouvelle ligne.
+- **Backfill par partition** : chaque run Airflow traite l'heure UTC de `data_interval_start`; une plage historique se rejoue explicitement avec `airflow dags backfill`.
 - **Configuration par environnement** : `consumer/db_config.py` lit `PGHOST/PGPORT/…` — le même code tourne en local (`localhost:5433`) et dans Airflow (`host.docker.internal`).
-- **Classification métier** (`transform.py`) : `speed_kmh = Sog × 1.852`, distance haversine au port (35.895, −5.502), `zone_status` par règles explicables (statut nav + distance + vitesse) : `AU_PORT / MOUILLAGE / APPROCHE / TRANSIT`.
+- **Classification métier** (`transform.py`) : facteur de conversion, rayon terrestre et seuils/statuts de zone sont lus depuis le contrat; la formule Haversine et l'ordre de priorité restent dans le code.
 - **Météo métier** : conditions évaluées `CALMES / AGITEES / DIFFICILES` (rafales et hauteur de vagues) — le lien météo ↔ opérations portuaires. Retry/backoff anti-429 intégré.
 
 ## ▶️ Lancer en local
 
 Prérequis : Docker Desktop, Node.js 22+ pour le dashboard web, Python pour le pipeline et l'API.
+
+### Tests unitaires du pipeline
+
+```powershell
+python -m pip install -r requirements-test.txt
+python -m pytest
+```
+
+Comportement AIS vérifié : `Cog=360` est accepté et conservé tel quel dans Silver; il n'est pas normalisé à `0`.
 
 ```bash
 # Lancer la base, l'API FastAPI et le dashboard React dans Docker
@@ -68,6 +77,21 @@ docker compose up --build -d
 # Dashboard : http://localhost:8501
 # Documentation API : http://localhost:8000/docs
 ```
+
+Dans la sidebar, **Dashboard** garde les KPI et graphiques; **Pipeline** regroupe le graphe, les logs Airflow et les contrôles manuels. Sur Pipeline, sélectionne une date et une heure UTC, puis :
+
+- **Run backfill** exécute `validate.py`, `record_metrics.py`, `load_silver.py`, `transform.py` et `gold.py` pour cette partition. Cela écrit dans les dossiers Silver/quarantaine et dans PostgreSQL; `gold.py` supprime puis reconstruit les tables Gold globales (comportement existant).
+- **Test idempotence** exécute `load_silver.py` deux fois pour la même partition, puis affiche les lignes insérées lors des deux passages. Le second résultat attendu est `0`.
+
+Ces opérations commencent uniquement après clic et confirmation. Elles nécessitent PostgreSQL disponible et un fichier Silver existant pour l'heure choisie lors du test d'idempotence. Les étapes, erreurs et sorties sont visibles dans le panneau d'exécution. Pour tester sans toucher aux données, utilise une copie locale du dépôt et une base PostgreSQL isolée.
+
+Ces actions lancent les scripts directement depuis le conteneur API : elles ne créent pas de `DagRun` Airflow. Pour une exécution orchestrée et visible dans Airflow, utilise son DAG planifié ou sa commande `airflow dags backfill`.
+
+### Monitoring qualité du pipeline
+
+Après la validation de chaque partition, le DAG Airflow, le reprocess et le backfill du dashboard appellent `consumer/record_metrics.py`. Le script compte les lignes non vides lues en Bronze, les événements écrits en Silver et ceux mis en quarantaine, puis enregistre `pipeline_run_metrics` dans le PostgreSQL projet `tanger_med`. Le score est `valid_rows / rows_read × 100`, arrondi à deux décimales; une partition vide a un score `NULL` car le ratio n'est pas défini. Les métriques sont historisées, une ligne par exécution de partition.
+
+L'endpoint `GET /api/pipeline/metrics?limit=20` fournit les métriques récentes au panneau **Pipeline run metrics**, placé à côté des logs Airflow. Avant la première exécution de validation, le panneau indique qu'aucune métrique n'a encore été initialisée.
 
 ### Développement du dashboard
 
@@ -95,14 +119,81 @@ pip install websockets pyyaml psycopg2-binary
 # Collecte temps réel (laisser tourner, Ctrl+C pour arrêter)
 python consumer/ais_consumer.py
 
-# Pipeline manuel (ou laisser Airflow le faire chaque heure)
+# Pipeline manuel (sans options, les scripts traitent toutes les partitions)
 python consumer/validate.py      # Bronze -> Silver + quarantaine
 python consumer/load_silver.py   # Silver -> PostgreSQL
 python consumer/transform.py     # enrichissement métier
 python consumer/gold.py          # tables Gold
+
+# Traiter une seule partition UTC (mêmes options pour les quatre scripts)
+python consumer/validate.py --date 2026-12-05 --hour 19
+python consumer/load_silver.py --date 2026-12-05 --hour 19
+python consumer/transform.py --date 2026-12-05 --hour 19
+python consumer/gold.py --date 2026-12-05 --hour 19
 python consumer/weather.py       # météo Open-Meteo
 
 ```
+
+`transform.py` limite les lignes aux `event_id` présents dans le fichier Silver de cette partition; il ne déduit pas la partition à partir de `event_time`. `gold.py` accepte les mêmes options, mais refait volontairement les agrégats sur toute la table `silver_enriched`.
+
+### Contrat v2 et reprocess (innovation)
+
+Le contrat v3 conserve le champ `flag` introduit en v2 et déclare aussi `ingestion_source` (`live`, `replay` ou `simulated`). La validation s'appuie toujours sur les champs du YAML; les champs déclarés avec un `silver_name` mais sans colonne Silver standard restent dans le JSON `contract_fields`. `ingestion_source` est une colonne Silver dédiée. Les colonnes `contract_version`, `contract_fields` et `ingestion_source` sont migrées automatiquement au prochain chargement; les événements historiques sans cette dernière valeur sont rétrocompatiblement considérés `live`.
+
+Les paramètres numériques de vitesse, rayon Haversine et classification `zone_status` sont configurables dans `transformations`. Le calcul Haversine, l'ordre de priorité (AU_PORT avant MOUILLAGE avant TRANSIT) et le mécanisme de lecture/écriture restent implémentés en Python.
+
+Pour rejouer les partitions Bronze existantes comprises entre deux heures UTC inclusives :
+
+```powershell
+python consumer/reprocess.py --start-date 2026-12-06 --start-hour 16 --end-date 2026-12-06 --end-hour 16
+```
+
+Le script ignore les heures sans fichier Bronze, exécute `validate → record_metrics → load_silver → transform` pour chaque partition trouvée, affiche la progression `n/N`, puis rafraîchit Gold une seule fois après toute la plage. Il s'arrête explicitement si une étape échoue. Le chargement met à jour la version et les champs contractuels en cas de conflit, sans insérer de doublon `event_id`.
+
+**Démo en cinq commandes** (choisir une partition Bronze existante; le reprocess écrit dans Silver/PostgreSQL et Gold est reconstruit) :
+
+```powershell
+# 1. Vérifier/démarrer le PostgreSQL projet
+docker compose up -d warehouse
+
+# 2. Reprocesser une partition sous le contrat v3
+python consumer/reprocess.py --start-date 2026-12-06 --start-hour 16 --end-date 2026-12-06 --end-hour 16
+
+# 3. Vérifier la version et la présence du champ dynamique
+docker compose exec warehouse psql -U radar -d tanger_med -c "SELECT contract_version, count(*) AS rows, count(*) FILTER (WHERE contract_fields ? 'flag') AS rows_with_flag FROM silver_positions GROUP BY contract_version ORDER BY contract_version;"
+
+# 4. Recharger la même partition pour vérifier l'idempotence
+python consumer/load_silver.py --date 2026-12-06 --hour 16
+
+# 5. Inspecter les champs dynamiques conservés
+docker compose exec warehouse psql -U radar -d tanger_med -c "SELECT contract_version, ingestion_source, contract_fields FROM silver_positions WHERE contract_version = 3 ORDER BY event_time DESC LIMIT 5;"
+```
+
+La propriété `flag` reste optionnelle : `rows_with_flag` vaut zéro si les événements AIS de cette partition ne la fournissent pas. Les tests ajoutent un `flag` à un événement temporaire et vérifient son stockage sous `contract_fields`, sans changer le code de validation. Pour une démonstration sans risque sur les données du projet, exécuter ces commandes sur une copie avec une base PostgreSQL isolée.
+
+### Source abstraite, replay et archive Bronze (Étape 6)
+
+`consumer/ais_consumer.py` consomme maintenant une abstraction `EventSource`: Open Waters reste la source live par défaut et `JSONLReplaySource` lit un fichier JSONL. La commande de replay est :
+
+```powershell
+python consumer/ais_consumer.py --replay data/sample_ais.jsonl --speed 10
+```
+
+`--speed` est un multiplicateur des intervalles entre timestamps d'événements (par défaut `1`, donc temps réel; `0` désactive l'attente). Pour marquer un fichier de test comme simulé, ajoute `--source simulated`; autrement le replay est marqué `replay`. Le consumer écrit `ingestion_source` dans Bronze, puis validation et chargement conservent ce champ jusqu'à `silver_positions`. Le champ fournisseur AIS original `source` reste inchangé. Le replay ajoute des lignes à Bronze, donc utilise une copie des données pour les essais.
+
+Pour exporter Bronze en archive compressée, avec une destination par défaut hors du dépôt :
+
+```powershell
+python consumer/export_bronze.py
+```
+
+Ou préciser un chemin externe au dépôt :
+
+```powershell
+python consumer/export_bronze.py --output "$HOME\bronze-archive.tar.gz"
+```
+
+Le script refuse un chemin de sortie dans le dépôt et ne remplace pas une archive déjà existante. L'archive ne contient que les fichiers Bronze et n'est pas ajoutée à Git.
 
 ### Airflow reproductible (Étape 7)
 
@@ -138,7 +229,21 @@ docker compose --env-file .env -f airflow/docker-compose.yml ps
 
 Ne lance pas `down -v` : cela supprimerait aussi le volume des métadonnées Airflow. Pour arrêter sans supprimer les données : `docker compose --env-file .env -f airflow/docker-compose.yml stop`.
 
-Vérifications après démarrage : ouvre `http://localhost:8081`, connecte-toi avec les valeurs admin du `.env`, puis vérifie que `tanger_med_pipeline` apparaît et n'est pas en pause. Le DAG est planifié `@hourly`; attends son prochain créneau (ou utilise **Trigger DAG** pour un test immédiat), puis vérifie les états et les logs des tâches. Le panneau **DAG runs & task logs** du dashboard lira ces mêmes runs/logs via `http://host.docker.internal:8081/api/v1`. Après avoir configuré les identifiants dans `.env`, recrée l'API du dashboard :
+Vérifications après démarrage : ouvre `http://localhost:8081`, connecte-toi avec les valeurs admin du `.env`, puis vérifie que `tanger_med_pipeline` apparaît et n'est pas en pause. Le DAG est planifié `@hourly`; son `data_interval_start` UTC fournit `--date` et `--hour`. `catchup=False` évite de lancer automatiquement toutes les anciennes heures, et `max_active_runs=1` sérialise les exécutions, notamment le rafraîchissement complet de Gold.
+
+Pour rejouer manuellement les heures 19:00 et 20:00 UTC du 5 décembre 2026, depuis la racine du dépôt :
+
+```powershell
+docker compose --env-file .env -f airflow/docker-compose.yml exec airflow-scheduler airflow dags backfill tanger_med_pipeline --start-date "2026-12-05T19:00:00+00:00" --end-date "2026-12-05T20:00:00+00:00"
+```
+
+Le backfill crée un run par intervalle horaire dans la plage demandée. Garde la plage petite au premier essai : une date de départ trop ancienne peut générer un grand nombre de runs et saturer le PC. Le chargement Silver est idempotent grâce à `event_id` clé primaire et `ON CONFLICT DO NOTHING`; pour le vérifier après le premier passage, relance deux fois `load_silver.py` avec la même date/heure dans le conteneur `airflow-scheduler` et vérifie que le second passage annonce `0` nouvelle ligne :
+
+```powershell
+docker compose --env-file .env -f airflow/docker-compose.yml exec airflow-scheduler python /opt/airflow/project/consumer/load_silver.py --date 2026-12-05 --hour 19
+```
+
+Le panneau **DAG runs & task logs** du dashboard lira ces mêmes runs/logs via `http://host.docker.internal:8081/api/v1`. Après avoir configuré les identifiants dans `.env`, recrée l'API du dashboard :
 
 ```powershell
 docker compose up -d api web
@@ -147,8 +252,8 @@ docker compose up -d api web
 ## 🗂️ Structure
 
 ```
-consumer/    ais_consumer.py · validate.py · load_silver.py · transform.py · gold.py · weather.py · db_config.py
-contracts/   contract.yaml (contrat dynamique v1)
+consumer/    ais_consumer.py · sources.py · export_bronze.py · validate.py · record_metrics.py · load_silver.py · transform.py · gold.py · reprocess.py · weather.py · db_config.py
+contracts/   contract.yaml (contrat dynamique v3)
 airflow/     docker-compose.yml · Dockerfile · requirements.txt · dags/tanger_med_pipeline.py
 dashboard/   api.py (FastAPI) · frontend/ (React + TypeScript + Leaflet) · Dockerfiles
 data/        bronze/ · silver/ · quarantine/ · bronze_weather/  (local, ignoré par Git)
@@ -183,7 +288,7 @@ Surfaces d'entrée, menaces (MMSI faux, vitesse impossible, téléportation, JSO
 |---|---|---|
 | 🔴 | Secrets | Mot de passe de dev par défaut dans `db_config.py` et `docker-compose.yml` ; port 5433 exposé sur toutes les interfaces → passer par `.env` et `127.0.0.1:5433` |
 | 🔴 | Tests | Aucun test de données invalides : vérifier que la quarantaine se remplit (0 rejet à ce jour) |
-| 🟠 | Backfill | DAG en `catchup=False`, tâches non paramétrées par heure → rendre le traitement par partition (`data_interval`) pour rejouer l'historique après un changement de contrat |
+| 🟠 | Backfill | Le traitement par partition (`data_interval`) est implémenté; rejouer une plage courte et vérifier le second chargement à 0 nouvelle ligne |
 | 🟠 | Airflow | Nouveau stack 2.10.5/LocalExecutor implémenté; démarrer et valider avant clôture de l'Étape 7 |
 | 🟠 | Source AIS | Lire les conditions d'utilisation d'Open Waters AIS ; conserver une archive Bronze + un mode replay |
 | 🟡 | Contrat | Règles de transformation encore codées dans `transform.py` ; vérifier le traitement de `Cog = 360` |
