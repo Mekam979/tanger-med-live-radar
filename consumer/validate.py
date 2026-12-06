@@ -7,12 +7,18 @@ Lit le contrat dynamique (contracts/contract.yaml) : AUCUNE regle en dur ici.
 
 Installation : pip install pyyaml
 Lancement    : python consumer/validate.py
+Partition    : python consumer/validate.py --date YYYY-MM-DD --hour HH
 """
 import glob
 import json
 import os
 import sys
 from collections import Counter
+
+if __package__:
+    from .partition import parse_partition_args, partition_glob
+else:
+    from partition import parse_partition_args, partition_glob
 
 try:
     import yaml
@@ -22,7 +28,8 @@ except ImportError:
 
 ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 CONTRACT_PATH = os.path.join(ROOT, "contracts", "contract.yaml")
-BRONZE_GLOB = os.path.join(ROOT, "data", "bronze", "date=*", "hour=*", "events.jsonl")
+BRONZE_DIR = os.path.join(ROOT, "data", "bronze")
+BRONZE_GLOB = partition_glob(BRONZE_DIR, "events.jsonl", None)
 SILVER_DIR = os.path.join(ROOT, "data", "silver")
 QUAR_DIR = os.path.join(ROOT, "data", "quarantine")
 
@@ -77,16 +84,17 @@ def check_fields(record, field_defs, scope, reasons):
             reasons.append(f"rule_violation:{scope}.{name}={value} ({f['rule']})")
 
 
-def to_silver(event):
+def to_silver(event, contract):
     """Aplatit un evenement valide avec les noms Silver du contrat."""
     msg = event.get("message") or {}
     heading = msg.get("TrueHeading")
     if heading == 511:  # piege AIS : 511 = non disponible
         heading = None
-    return {
+    silver = {
         "event_id": event.get("id"),
         "event_time": event.get("time"),
         "source": event.get("source"),
+        "ingestion_source": event.get("ingestion_source", "live"),
         "mmsi": event.get("mmsi"),
         "msg_type": event.get("msg_type"),
         "lat": event.get("lat"),
@@ -95,17 +103,43 @@ def to_silver(event):
         "cog_deg": msg.get("Cog"),
         "heading_deg": heading,
         "nav_status": msg.get("NavigationalStatus"),
+        "contract_version": contract["version"],
     }
+    core_fields = set(silver)
+    contract_fields = {}
+    for scope, record in (
+        ("envelope", event),
+        ("message_position", msg),
+    ):
+        for field in contract.get(scope, []):
+            source_name = field["name"]
+            silver_name = field.get("silver_name")
+            if (
+                silver_name
+                and silver_name not in core_fields
+                and source_name in record
+            ):
+                contract_fields[silver_name] = record[source_name]
+    silver["contract_fields"] = contract_fields
+    return silver
 
 
-def main():
+def main(partition=None):
     with open(CONTRACT_PATH, encoding="utf-8") as f:
         contract = yaml.safe_load(f)
     print(f"Contrat charge : version {contract['version']} ({CONTRACT_PATH})")
 
-    files = sorted(glob.glob(BRONZE_GLOB))
+    bronze_glob = (
+        partition_glob(BRONZE_DIR, "events.jsonl", partition)
+        if partition
+        else BRONZE_GLOB
+    )
+    files = sorted(glob.glob(bronze_glob))
     if not files:
-        print("Aucun fichier Bronze trouve. Lance d'abord consumer/ais_consumer.py")
+        if partition:
+            print(f"Aucun fichier Bronze trouve pour {partition.date} heure {partition.hour}.")
+        else:
+            print("Aucun fichier Bronze trouve. Lance d'abord consumer/ais_consumer.py")
         return
 
     seen_ids = set()
@@ -159,7 +193,13 @@ def main():
                     f_quar.write(json.dumps(out, ensure_ascii=False) + "\n")
                 else:
                     counters["silver"] += 1
-                    f_silver.write(json.dumps(to_silver(event), ensure_ascii=False) + "\n")
+                    f_silver.write(
+                        json.dumps(
+                            to_silver(event, contract),
+                            ensure_ascii=False,
+                        )
+                        + "\n"
+                    )
 
     print("=" * 60)
     print(f"TOTAL Bronze lus     : {counters['total']}")
@@ -173,4 +213,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    main(parse_partition_args())

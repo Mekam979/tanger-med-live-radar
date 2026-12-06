@@ -1,5 +1,5 @@
 # ============================================================
-# Contrat de donnees dynamique - Tanger Med Live Radar - v1
+# Contrat de donnees dynamique - Tanger Med Live Radar - v3
 # ------------------------------------------------------------
 # Source : Open Waters AIS, WebSocket wss://ais.openwaters.io/v1/stream
 # Ce fichier decrit les evenements REELS observes dans Bronze
@@ -13,7 +13,7 @@
 #   La quarantaine n'est JAMAIS un crash : l'evenement est mis de cote, avec sa raison.
 # ============================================================
 
-version: 1
+version: 3
 source: openwaters_ais_websocket
 event_type: event
 
@@ -49,6 +49,11 @@ envelope:
   - name: source
     type: string
     required: true                # ex. aishub, aisstream
+  - name: ingestion_source
+    type: string
+    required: false
+    allowed: [live, replay, simulated]
+    silver_name: ingestion_source
   - name: license
     type: string
     required: true                # attribution obligatoire : on garde la trace
@@ -61,6 +66,10 @@ envelope:
   - name: channel
     type: string
     required: false
+  - name: flag
+    type: string
+    required: false
+    silver_name: flag
   - name: synthesized
     type: boolean
     required: false               # true = evenement decode/recompose par l'agregateur
@@ -154,7 +163,6 @@ static_fields:
   - { name: eta,         type: string,  required: false, silver_name: eta }
   - { name: imo,         type: integer, required: false, silver_name: imo }
   - { name: callsign,    type: string,  required: false, silver_name: callsign }
-  - { name: flag,        type: string,  required: false, silver_name: flag }
   - { name: length,      type: float,   required: false, silver_name: length_m }
   - { name: beam,        type: float,   required: false, silver_name: beam_m }
   - { name: draught,     type: float,   required: false, silver_name: draught_m }
@@ -163,8 +171,25 @@ static_fields:
 # 4) Transformations declarees (appliquees a l'etape 5, pas ici)
 # ------------------------------------------------------------
 transformations:
-  speed_kmh: "sog_knots * 1.852"
-  distance_to_port_km: "haversine(lat, lon, port_reference.lat, port_reference.lon)"
+  speed_kmh:
+    factor: 1.852
+  distance_to_port_km:
+    method: haversine
+    earth_radius_km: 6371.0
+  zone_status:
+    au_port:
+      label: AU_PORT
+      moored_nav_status: 5
+      max_distance_km: 2.5
+      max_speed_knots: 1
+    mouillage:
+      label: MOUILLAGE
+      anchored_nav_status: 1
+      max_speed_knots: 1
+    transit:
+      label: TRANSIT
+      min_speed_knots: 5
+    approach_label: APPROCHE
 
 # ------------------------------------------------------------
 # 5) Politique de quarantaine
