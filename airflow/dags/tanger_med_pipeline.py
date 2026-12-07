@@ -11,16 +11,23 @@ catchup=False avoids an automatic backlog; use Airflow's backfill command
 to replay an explicit range. The consumer (WebSocket) runs outside Airflow:
 it is a continuous stream, not a batch job.
 """
+import logging
+import shlex
 from datetime import datetime, timedelta, timezone
 
 from airflow import DAG
 from airflow.operators.bash import BashOperator
+
+from consumer.pipeline_catalog import build_task_plan, load_pipeline_spec
 
 PROJECT = "/opt/airflow/project/consumer"
 PARTITION_ARGS = (
     "--date {{ data_interval_start.strftime('%Y-%m-%d') }} "
     "--hour {{ data_interval_start.strftime('%H') }}"
 )
+logger = logging.getLogger(__name__)
+pipeline_spec = load_pipeline_spec(logger=logger)
+task_plan = build_task_plan(pipeline_spec)
 
 default_args = {
     "owner": "tanger-med",
@@ -39,31 +46,27 @@ with DAG(
     tags=["tanger-med", "ais", "dataops"],
 ) as dag:
 
-    validate = BashOperator(
-        task_id="validate_bronze_to_silver",
-        bash_command=f"python {PROJECT}/validate.py {PARTITION_ARGS}",
-    )
-    record_metrics = BashOperator(
-        task_id="record_pipeline_metrics",
-        bash_command=f"python {PROJECT}/record_metrics.py {PARTITION_ARGS}",
-    )
-    load = BashOperator(
-        task_id="load_silver_to_postgres",
-        bash_command=f"python {PROJECT}/load_silver.py {PARTITION_ARGS}",
-    )
-    transform = BashOperator(
-        task_id="transform_enrich",
-        bash_command=f"python {PROJECT}/transform.py {PARTITION_ARGS}",
-    )
-    gold = BashOperator(
-        task_id="build_gold",
-        bash_command=f"python {PROJECT}/gold.py {PARTITION_ARGS}",
-    )
-    weather = BashOperator(
-        task_id="fetch_weather",
-        bash_command=f"python {PROJECT}/weather.py",
-    )
+    tasks = {}
+    for step in task_plan:
+        command = f"python {PROJECT}/{step['script']}"
+        if step["partitioned"]:
+            command = f"{command} {PARTITION_ARGS}"
+        for parameter_name, flag in step["cli_params"].items():
+            value = shlex.quote(str(step["params"][parameter_name]))
+            command = f"{command} {flag} {value}"
 
-    validate >> record_metrics >> load >> transform >> gold
-    # fetch_weather is INDEPENDENT (external source): it runs in parallel,
-    # it does not wait for the AIS chain and the chain does not wait for it.
+        operator_options = {}
+        timeout_seconds = step["params"]["timeout_seconds"]
+        if timeout_seconds:
+            operator_options["execution_timeout"] = timedelta(
+                seconds=timeout_seconds
+            )
+        tasks[step["id"]] = BashOperator(
+            task_id=step["id"],
+            bash_command=command,
+            **operator_options,
+        )
+
+    for step in task_plan:
+        for dependency in step["depends_on"]:
+            tasks[dependency] >> tasks[step["id"]]

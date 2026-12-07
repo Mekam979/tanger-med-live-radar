@@ -113,5 +113,77 @@ export interface DashboardData {
   zones: ZoneSummary[];
   traffic: HourlyTraffic[];
   weather: WeatherObservation | null;
+  weather_history: WeatherObservation[];
   pipeline: PipelineInfo;
+}
+
+export interface PipelineParameterSchema {
+  label: string;
+  type: "integer" | "number" | "string" | "boolean";
+  min?: number;
+  max?: number;
+  default: number | string | boolean | null;
+  required?: boolean;
+}
+
+export interface PipelineCatalogEntry {
+  label: string;
+  description: string;
+  script: string;
+  partitioned: boolean;
+  required: boolean;
+  required_task_id: string | null;
+  params: Record<string, PipelineParameterSchema>;
+  cli_params: Record<string, string>;
+}
+
+export interface PipelineStep {
+  id: string;
+  type: string;
+  params: Record<string, number | string | boolean>;
+  depends_on: string[];
+  enabled: boolean;
+}
+
+export interface PipelineSpec {
+  version: number;
+  steps: PipelineStep[];
+  saved_at: string | null;
+  actor: string;
+  summary: string;
+  airflow_sync: {
+    status: "unknown" | "pending" | "synchronized" | "unavailable";
+    last_parsed_time: string | null;
+    spec_saved_at: string | null;
+    detail?: string;
+  };
+}
+
+export interface PipelineHistoryEntry {
+  version: number;
+  saved_at: string | null;
+  actor: string;
+  summary: string;
+}
+
+export interface PipelineAnomaly {
+  mmsi: number;
+  from_event_id: string;
+  to_event_id: string;
+  from_event_time: string;
+  to_event_time: string;
+  distance_km: number;
+  duration_seconds: number;
+  implied_speed_knots: number;
+  partition_date: string;
+  partition_hour: number;
+}
+
+export interface PipelineAlert {
+  partition_date: string;
+  partition_hour: number;
+  zone_status: string;
+  vessel_count: number;
+  threshold: number;
+  recorded_at: string;
 }

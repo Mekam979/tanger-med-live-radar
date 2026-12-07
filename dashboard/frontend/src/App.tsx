@@ -5,6 +5,21 @@ import {
   Popup,
   TileLayer,
 } from "react-leaflet";
+import {
+  Area,
+  Bar,
+  CartesianGrid,
+  Cell,
+  ComposedChart,
+  Legend,
+  Line,
+  Pie,
+  PieChart,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from "recharts";
 import type {
   DashboardData,
   AirflowDagRun,
@@ -12,12 +27,18 @@ import type {
   AirflowTaskLog,
   HourlyTraffic,
   PipelineJob,
-  PipelineInfo,
   PipelineRunMetric,
+  PipelineAlert,
+  PipelineAnomaly,
+  PipelineCatalogEntry,
+  PipelineHistoryEntry,
+  PipelineSpec,
+  PipelineStep,
   Vessel,
   WeatherObservation,
   ZoneSummary,
 } from "./types";
+import { labels } from "./labels";
 
 const REFRESH_INTERVAL_MS = 60_000;
 const THEME_STORAGE_KEY = "tanger-med-dashboard-theme";
@@ -37,7 +58,7 @@ function getInitialTheme(): Theme {
 function formatNumber(value: number | null | undefined, digits = 1): string {
   return value == null || !Number.isFinite(value)
     ? "—"
-    : value.toLocaleString(undefined, {
+    : value.toLocaleString("fr-FR", {
         maximumFractionDigits: digits,
         minimumFractionDigits: digits,
       });
@@ -48,7 +69,7 @@ function formatTime(value: string | null | undefined): string {
   const date = new Date(value);
   return Number.isNaN(date.getTime())
     ? "—"
-    : `${date.toLocaleString(undefined, {
+    : `${date.toLocaleString("fr-FR", {
         dateStyle: "medium",
         timeStyle: "short",
         timeZone: "UTC",
@@ -64,21 +85,21 @@ function WeatherCard({ weather }: { weather: WeatherObservation | null }) {
     return (
       <div className="empty-state">
         <span className="empty-state__icon">◌</span>
-        <p>No weather observation yet</p>
-        <span>Run the weather pipeline to populate this panel.</span>
+        <p>{labels.dashboard.noWeather}</p>
+        <span>{labels.dashboard.weatherHint}</span>
       </div>
     );
   }
 
   const metrics = [
-    { label: "Temperature", value: formatNumber(weather.temperature_c), unit: "°C" },
+    { label: labels.weather.temperature, value: formatNumber(weather.temperature_c), unit: "°C" },
     {
-      label: "Wind / gusts",
+      label: labels.weather.wind,
       value: `${formatNumber(weather.wind_speed_kmh)} / ${formatNumber(weather.wind_gusts_kmh)}`,
       unit: "km/h",
     },
-    { label: "Wave height", value: formatNumber(weather.wave_height_m), unit: "m" },
-    { label: "Wave period", value: formatNumber(weather.wave_period_s), unit: "s" },
+    { label: labels.weather.waveHeight, value: formatNumber(weather.wave_height_m), unit: "m" },
+    { label: labels.weather.wavePeriod, value: formatNumber(weather.wave_period_s), unit: "s" },
   ];
 
   return (
@@ -87,7 +108,7 @@ function WeatherCard({ weather }: { weather: WeatherObservation | null }) {
         <span
           className={`weather-status__dot weather-status__dot--${weather.conditions?.toLowerCase() ?? "unknown"}`}
         />
-        <span>{weather.conditions ?? "Unknown"}</span>
+        <span>{weather.conditions ?? "Inconnu"}</span>
         <span className="weather-status__time">{formatTime(weather.observed_at)}</span>
       </div>
       <div className="weather-grid">
@@ -105,92 +126,225 @@ function WeatherCard({ weather }: { weather: WeatherObservation | null }) {
 }
 
 function ZonePanel({ zones }: { zones: ZoneSummary[] }) {
-  const totalVessels = zones.reduce((sum, zone) => sum + zone.distinct_vessels, 0);
-
   if (!zones.length) {
-    return <p className="muted-copy">Zone totals will appear after the Gold pipeline runs.</p>;
+    return <p className="muted-copy">{labels.dashboard.noZones}</p>;
   }
-
+  const chartData = zones.map((zone) => ({
+    name: zone.zone_status.replaceAll("_", " "),
+    value: zone.distinct_vessels,
+    color: zoneColor(zone.zone_status),
+  }));
   return (
-    <div className="zone-list">
-      {zones.map((zone) => {
-        const share = totalVessels
-          ? (zone.distinct_vessels / totalVessels) * 100
-          : 0;
-        return (
-          <div className="zone-row" key={zone.zone_status}>
-            <div className="zone-row__top">
-              <span className="zone-row__name">
-                <i style={{ backgroundColor: zoneColor(zone.zone_status) }} />
-                {zone.zone_status.replaceAll("_", " ")}
-              </span>
-              <strong>{zone.distinct_vessels}</strong>
-            </div>
-            <div className="zone-track">
-              <div
-                className="zone-track__fill"
-                style={{
-                  width: `${share}%`,
-                  backgroundColor: zoneColor(zone.zone_status),
-                }}
-              />
-            </div>
-            <span className="zone-row__detail">
-              {zone.positions.toLocaleString()} positions
-            </span>
-          </div>
-        );
-      })}
+    <div className="recharts-chart recharts-chart--donut">
+      <ResponsiveContainer width="100%" height="100%">
+        <PieChart>
+          <Pie
+            data={chartData}
+            dataKey="value"
+            nameKey="name"
+            cx="50%"
+            cy="50%"
+            innerRadius="58%"
+            outerRadius="82%"
+            paddingAngle={2}
+            label={({ name, value }) => `${name}: ${value}`}
+          >
+            {chartData.map((entry) => (
+              <Cell key={entry.name} fill={entry.color} />
+            ))}
+          </Pie>
+          <Tooltip
+            formatter={(value) =>
+              [`${Number(value ?? 0).toLocaleString("fr-FR")} navires`, "Navires"]}
+          />
+        </PieChart>
+      </ResponsiveContainer>
     </div>
   );
 }
 
 function TrafficChart({ traffic }: { traffic: HourlyTraffic[] }) {
   if (!traffic.length) {
-    return <p className="muted-copy">Hourly traffic will appear after the Gold pipeline runs.</p>;
+    return <p className="muted-copy">{labels.dashboard.noTraffic}</p>;
   }
-
-  const maxPositions = Math.max(...traffic.map((item) => item.positions), 1);
+  const chartData = traffic.map((item) => ({
+    heure: new Date(item.hour).toLocaleTimeString("fr-FR", {
+      hour: "2-digit",
+      minute: "2-digit",
+      timeZone: "UTC",
+    }),
+    positions: item.positions,
+    navires: item.distinct_vessels,
+  }));
   return (
-    <>
-      <div className="traffic-chart">
-        {traffic.map((item) => (
-          <div
-            className="traffic-column"
-            key={item.hour}
-            title={`${formatTime(item.hour)} · ${item.positions} positions · ${item.distinct_vessels} vessels`}
-          >
-            <div className="traffic-column__bars">
-              <span
-                className="traffic-column__positions"
-                style={{ height: `${Math.max((item.positions / maxPositions) * 100, 4)}%` }}
-              />
-              <span
-                className="traffic-column__vessels"
-                style={{ height: `${Math.max((item.distinct_vessels / maxPositions) * 100, 4)}%` }}
-              />
-            </div>
-            <span className="traffic-column__label">
-              {new Date(item.hour).toLocaleTimeString(undefined, {
-                hour: "2-digit",
-                minute: "2-digit",
-                timeZone: "UTC",
-              })}
-            </span>
-          </div>
-        ))}
+    <div className="recharts-chart">
+      <ResponsiveContainer width="100%" height="100%">
+        <ComposedChart data={chartData} margin={{ top: 10, right: 8, left: -12, bottom: 0 }}>
+          <CartesianGrid strokeDasharray="3 3" opacity={0.18} />
+          <XAxis dataKey="heure" tick={{ fontSize: 12 }} />
+          <YAxis tick={{ fontSize: 12 }} />
+          <Tooltip />
+          <Legend />
+          <Area type="monotone" dataKey="positions" name="Positions" fill="#45d6d0" fillOpacity={0.14} stroke="#45d6d0" />
+          <Line type="monotone" dataKey="navires" name="Navires distincts" stroke="#ffb84d" strokeWidth={3} dot={false} />
+        </ComposedChart>
+      </ResponsiveContainer>
+    </div>
+  );
+}
+
+function SpeedHistogram({ vessels }: { vessels: Vessel[] }) {
+  const buckets = [
+    { name: "0–10", min: 0, max: 10, count: 0 },
+    { name: "10–20", min: 10, max: 20, count: 0 },
+    { name: "20–30", min: 20, max: 30, count: 0 },
+    { name: "30–50", min: 30, max: 50, count: 0 },
+    { name: "50+", min: 50, max: Infinity, count: 0 },
+  ];
+  for (const vessel of vessels) {
+    if (vessel.speed_kmh == null || !Number.isFinite(vessel.speed_kmh)) continue;
+    const bucket = buckets.find(
+      (candidate) =>
+        vessel.speed_kmh! >= candidate.min &&
+        vessel.speed_kmh! < candidate.max,
+    );
+    if (bucket) bucket.count += 1;
+  }
+  if (!vessels.length) {
+    return <p className="muted-copy">Aucune vitesse disponible.</p>;
+  }
+  return (
+    <div className="recharts-chart">
+      <ResponsiveContainer width="100%" height="100%">
+        <ComposedChart data={buckets} margin={{ top: 10, right: 8, left: -12, bottom: 0 }}>
+          <CartesianGrid strokeDasharray="3 3" opacity={0.18} />
+          <XAxis dataKey="name" tick={{ fontSize: 12 }} label={{ value: "km/h", position: "insideBottom", offset: -4 }} />
+          <YAxis allowDecimals={false} tick={{ fontSize: 12 }} />
+          <Tooltip formatter={(value) => [`${Number(value ?? 0)} navires`, "Effectif"]} />
+          <Bar dataKey="count" name="Navires" fill="#56a8ff" radius={[5, 5, 0, 0]} />
+        </ComposedChart>
+      </ResponsiveContainer>
+    </div>
+  );
+}
+
+function WeatherTrafficChart({
+  weatherHistory,
+  traffic,
+}: {
+  weatherHistory: WeatherObservation[];
+  traffic: HourlyTraffic[];
+}) {
+  const trafficByHour = new Map(
+    traffic.map((item) => [
+      new Date(item.hour).toISOString().slice(0, 13),
+      item.distinct_vessels,
+    ]),
+  );
+  const chartData = weatherHistory.map((weather) => ({
+    heure: new Date(weather.observed_at).toLocaleTimeString("fr-FR", {
+      hour: "2-digit",
+      minute: "2-digit",
+      timeZone: "UTC",
+    }),
+    vagues: weather.wave_height_m,
+    rafales: weather.wind_gusts_kmh,
+    navires: trafficByHour.get(
+      new Date(weather.observed_at).toISOString().slice(0, 13),
+    ) ?? 0,
+  }));
+  if (!chartData.length) {
+    return <p className="muted-copy">Aucune donnée météo disponible.</p>;
+  }
+  return (
+    <div className="recharts-chart">
+      <ResponsiveContainer width="100%" height="100%">
+        <ComposedChart data={chartData} margin={{ top: 10, right: 8, left: -12, bottom: 0 }}>
+          <CartesianGrid strokeDasharray="3 3" opacity={0.18} />
+          <XAxis dataKey="heure" tick={{ fontSize: 12 }} />
+          <YAxis tick={{ fontSize: 12 }} />
+          <Tooltip />
+          <Legend />
+          <Line type="monotone" dataKey="vagues" name="Vagues (m)" stroke="#45d6d0" strokeWidth={2} dot={false} />
+          <Line type="monotone" dataKey="rafales" name="Rafales (km/h)" stroke="#ff6d79" strokeWidth={2} dot={false} />
+          <Bar dataKey="navires" name="Navires" fill="#ffb84d" fillOpacity={0.38} />
+        </ComposedChart>
+      </ResponsiveContainer>
+    </div>
+  );
+}
+
+function QualityChart() {
+  const [metrics, setMetrics] = useState<PipelineRunMetric[]>([]);
+  const [reasons, setReasons] = useState<Array<{ reason: string; count: number }>>([]);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    Promise.all([
+      fetchApiJson<{ initialized: boolean; metrics: PipelineRunMetric[] }>(
+        "/api/pipeline/metrics?limit=20",
+        controller.signal,
+      ),
+      fetchApiJson<{ initialized: boolean; reasons: Array<{ reason: string; count: number }> }>(
+        "/api/pipeline/quarantine-reasons?limit=12",
+        controller.signal,
+      ),
+    ]).then(([metricResponse, reasonResponse]) => {
+      setMetrics(metricResponse.metrics.slice().reverse());
+      setReasons(reasonResponse.reasons);
+      setError(null);
+    }).catch((reason) => {
+      if (!controller.signal.aborted) {
+        setError(reason instanceof Error ? reason.message : "Qualité indisponible.");
+      }
+    });
+    return () => controller.abort();
+  }, []);
+
+  const chartData = metrics.map((metric) => ({
+    partition: `${metric.partition_date} ${String(metric.partition_hour).padStart(2, "0")}h`,
+    qualité: metric.quality_score,
+  }));
+  if (error) {
+    return <p className="muted-copy">{error}</p>;
+  }
+  if (!chartData.length && !reasons.length) {
+    return <p className="muted-copy">Aucune donnée de qualité disponible.</p>;
+  }
+  return (
+    <div className="quality-chart-layout">
+      <div className="recharts-chart recharts-chart--quality">
+        <ResponsiveContainer width="100%" height="100%">
+          <ComposedChart data={chartData} margin={{ top: 10, right: 8, left: -12, bottom: 0 }}>
+            <CartesianGrid strokeDasharray="3 3" opacity={0.18} />
+            <XAxis dataKey="partition" tick={{ fontSize: 11 }} />
+            <YAxis domain={[0, 100]} tick={{ fontSize: 12 }} />
+            <Tooltip />
+            <Line type="monotone" dataKey="qualité" name="Qualité / 100" stroke="#37d6a1" strokeWidth={3} dot />
+          </ComposedChart>
+        </ResponsiveContainer>
       </div>
-      <div className="chart-legend">
-        <span><i className="chart-legend__positions" /> Positions</span>
-        <span><i className="chart-legend__vessels" /> Distinct vessels</span>
-      </div>
-    </>
+      {!!reasons.length && (
+        <div className="recharts-chart recharts-chart--quality">
+          <ResponsiveContainer width="100%" height="100%">
+            <ComposedChart data={reasons} layout="vertical" margin={{ top: 8, right: 8, left: 20, bottom: 0 }}>
+              <CartesianGrid strokeDasharray="3 3" opacity={0.18} />
+              <XAxis type="number" allowDecimals={false} tick={{ fontSize: 12 }} />
+              <YAxis type="category" dataKey="reason" width={110} tick={{ fontSize: 11 }} />
+              <Tooltip formatter={(value) => [`${Number(value ?? 0)} rejets`, "Quantité"]} />
+              <Bar dataKey="count" name="Rejets" fill="#ff6d79" radius={[0, 5, 5, 0]} />
+            </ComposedChart>
+          </ResponsiveContainer>
+        </div>
+      )}
+    </div>
   );
 }
 
 function VesselTable({ vessels }: { vessels: Vessel[] }) {
   if (!vessels.length) {
-    return <p className="muted-copy">No vessel positions are available.</p>;
+    return <p className="muted-copy">{labels.dashboard.noVessels}</p>;
   }
 
   return (
@@ -198,11 +352,11 @@ function VesselTable({ vessels }: { vessels: Vessel[] }) {
       <table>
         <thead>
           <tr>
-            <th>MMSI</th>
-            <th>Zone</th>
-            <th>Speed</th>
-            <th>Distance to port</th>
-            <th>Last position (UTC)</th>
+        <th>{labels.table.mmsi}</th>
+        <th>{labels.table.zone}</th>
+        <th>{labels.table.speed}</th>
+        <th>{labels.table.distance}</th>
+        <th>{labels.table.lastPosition}</th>
           </tr>
         </thead>
         <tbody>
@@ -228,111 +382,120 @@ function VesselTable({ vessels }: { vessels: Vessel[] }) {
 
 function VesselMap({ vessels }: { vessels: Vessel[] }) {
   const center: [number, number] = [35.895, -5.502];
+  const [selectedZone, setSelectedZone] = useState<string | null>(null);
+  const zoneCounts = vessels.reduce<Record<string, number>>((counts, vessel) => {
+    counts[vessel.zone_status] = (counts[vessel.zone_status] ?? 0) + 1;
+    return counts;
+  }, {});
+  const visibleVessels = selectedZone
+    ? vessels.filter((vessel) => vessel.zone_status === selectedZone)
+    : vessels;
 
   return (
-    <div className="map-frame">
-      <MapContainer center={center} zoom={9} scrollWheelZoom>
-        <TileLayer
-          attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
-          url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
-        />
-        {vessels.map((vessel) => (
-          <CircleMarker
-            key={vessel.mmsi}
-            center={[vessel.lat, vessel.lon]}
-            radius={7}
-            pathOptions={{
-              color: "#07111f",
-              weight: 2,
-              fillColor: zoneColor(vessel.zone_status),
-              fillOpacity: 0.9,
-            }}
-          >
-            <Popup>
-              <strong>MMSI {vessel.mmsi}</strong>
-              <br />
-              {vessel.zone_status.replaceAll("_", " ")}
-              <br />
-              {formatNumber(vessel.speed_kmh)} km/h
-              <br />
-              {formatNumber(vessel.distance_port_km)} km from port
-              <br />
-              {formatTime(vessel.event_time)}
-            </Popup>
-          </CircleMarker>
-        ))}
-      </MapContainer>
-      <div className="map-legend">
+    <div className="vessel-radar">
+      <div className="radar-filters" role="group" aria-label="Filtrer les navires par zone">
+        <button
+          type="button"
+          className={`radar-filter${selectedZone === null ? " is-active" : ""}`}
+          aria-pressed={selectedZone === null}
+          onClick={() => setSelectedZone(null)}
+        >
+          Tous <span>{vessels.length}</span>
+        </button>
         {Object.entries(ZONE_COLORS).map(([zone, color]) => (
-          <span key={zone}>
+          <button
+            type="button"
+            key={zone}
+            className={`radar-filter${selectedZone === zone ? " is-active" : ""}`}
+            aria-pressed={selectedZone === zone}
+            disabled={!zoneCounts[zone]}
+            onClick={() => setSelectedZone((current) => current === zone ? null : zone)}
+          >
             <i style={{ backgroundColor: color }} />
             {zone.replaceAll("_", " ")}
-          </span>
+            <span>{zoneCounts[zone] ?? 0}</span>
+          </button>
         ))}
+        <span className="radar-filter-count">
+          {visibleVessels.length} navire{visibleVessels.length === 1 ? "" : "s"}
+        </span>
+      </div>
+      <div className="map-frame">
+        <MapContainer center={center} zoom={9} scrollWheelZoom>
+          <TileLayer
+            attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+            url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
+          />
+          {visibleVessels.map((vessel) => (
+            <CircleMarker
+              key={vessel.mmsi}
+              center={[vessel.lat, vessel.lon]}
+              radius={7}
+              pathOptions={{
+                color: "#07111f",
+                weight: 2,
+                fillColor: zoneColor(vessel.zone_status),
+                fillOpacity: 0.9,
+              }}
+            >
+              <Popup>
+                <strong>MMSI {vessel.mmsi}</strong>
+                <br />
+                {vessel.zone_status.replaceAll("_", " ")}
+                <br />
+                {formatNumber(vessel.speed_kmh)} km/h
+                <br />
+                {formatNumber(vessel.distance_port_km)} km du port
+                <br />
+                {formatTime(vessel.event_time)}
+              </Popup>
+            </CircleMarker>
+          ))}
+        </MapContainer>
+        <div className="map-legend">
+          {Object.entries(ZONE_COLORS).map(([zone, color]) => (
+            <span key={zone}>
+              <i style={{ backgroundColor: color }} />
+              {zone.replaceAll("_", " ")}
+            </span>
+          ))}
+        </div>
       </div>
     </div>
   );
 }
 
-function PipelinePanel({ pipeline }: { pipeline: PipelineInfo }) {
-  return (
-    <article className="panel pipeline-panel">
-      <div className="panel-heading">
-        <div>
-          <div className="eyebrow">DATA PLATFORM</div>
-          <h2>Pipeline overview</h2>
-        </div>
-        <span className="panel-count">{pipeline.schedule}</span>
-      </div>
-      <div className="pipeline-facts">
-        <div className="pipeline-fact">
-          <span className="pipeline-fact__icon">◇</span>
-          <span>
-            <small>Validation</small>
-            <strong>{pipeline.contract}</strong>
-          </span>
-        </div>
-        <div className="pipeline-fact">
-          <span className="pipeline-fact__icon">↺</span>
-          <span>
-            <small>Processing</small>
-            <strong>{pipeline.processing}</strong>
-          </span>
-        </div>
-      </div>
-      <div className="pipeline-stages">
-        {pipeline.stages.map((stage) => {
-          const hasOutput = stage.records > 0;
-          return (
-            <div className="pipeline-stage" key={stage.output}>
-              <div className="pipeline-stage__top">
-                <span className={`pipeline-stage__status${hasOutput ? " is-ready" : ""}`}>
-                  <i />
-                  {hasOutput ? "Output available" : "No output"}
-                </span>
-              </div>
-              <strong className="pipeline-stage__name">{stage.stage}</strong>
-              <span className="pipeline-stage__output">{stage.output}</span>
-              <div className="pipeline-stage__count">
-                <strong>{stage.records.toLocaleString()}</strong>
-                <span>records</span>
-              </div>
-              <span className="pipeline-stage__time">
-                Latest: {formatTime(stage.latest_at)}
-              </span>
-            </div>
-          );
-        })}
-      </div>
-      <p className="pipeline-note">
-        Output availability is based on stored database rows; scheduled run status and logs are shown below.
-      </p>
-    </article>
-  );
-}
-
 function airflowStateClass(state: string | null | undefined): string {
   return (state ?? "unknown").toLowerCase().replace(/[^a-z0-9_-]/g, "");
+}
+
+function wrapPipelineLabel(label: string, maxLength = 21): string[] {
+  const words = label.split(/\s+/);
+  const lines: string[] = [];
+  let line = "";
+  for (const word of words) {
+    const candidate = line ? `${line} ${word}` : word;
+    if (line && candidate.length > maxLength) {
+      lines.push(line);
+      line = word;
+    } else {
+      line = candidate;
+    }
+  }
+  if (line) lines.push(line);
+  return lines;
+}
+
+function pipelineStateLabel(state: string): string {
+  const labels: Record<string, string> = {
+    success: "Réussi",
+    failed: "Échec",
+    running: "En cours",
+    queued: "En attente",
+    not_executed: "Non exécuté",
+    unknown: "Inconnu",
+  };
+  return labels[state] ?? state.replaceAll("_", " ");
 }
 
 async function fetchApiJson<T>(
@@ -377,7 +540,7 @@ function PipelineMetricsPanel() {
       .catch((reason: unknown) => {
         if (controller.signal.aborted) return;
         setError(
-          reason instanceof Error ? reason.message : "Could not load pipeline metrics.",
+          reason instanceof Error ? reason.message : "Impossible de charger les métriques du pipeline.",
         );
         setMetrics([]);
       })
@@ -393,7 +556,7 @@ function PipelineMetricsPanel() {
       <div className="panel-heading">
         <div>
           <div className="eyebrow">DATA QUALITY · VALIDATION</div>
-          <h2>Pipeline run metrics</h2>
+          <h2>Métriques du pipeline</h2>
         </div>
         <button
           className="refresh-button"
@@ -402,7 +565,7 @@ function PipelineMetricsPanel() {
           disabled={loading}
         >
           <span className={loading ? "refresh-icon refresh-icon--loading" : "refresh-icon"}>↻</span>
-          Refresh
+          Actualiser
         </button>
       </div>
 
@@ -416,7 +579,7 @@ function PipelineMetricsPanel() {
           {latest ? (
             <div className="pipeline-metrics-kpis">
               <div className="pipeline-metric">
-                <span>Quality score</span>
+                <span>Qualité</span>
                 <strong>
                   {latest.quality_score === null
                     ? "—"
@@ -424,25 +587,25 @@ function PipelineMetricsPanel() {
                 </strong>
               </div>
               <div className="pipeline-metric">
-                <span>Rows read</span>
+                <span>Lignes lues</span>
                 <strong>{latest.rows_read.toLocaleString()}</strong>
               </div>
               <div className="pipeline-metric">
-                <span>Valid</span>
+                <span>Valides</span>
                 <strong>{latest.valid_rows.toLocaleString()}</strong>
               </div>
               <div className="pipeline-metric">
-                <span>Quarantined</span>
+                <span>Rejetées</span>
                 <strong>{latest.quarantined_rows.toLocaleString()}</strong>
               </div>
             </div>
           ) : (
             <div className="pipeline-metrics-empty" role="status">
               {loading
-                ? "Loading pipeline metrics…"
+                ? "Chargement des métriques…"
                 : initialized
-                  ? "No pipeline runs recorded yet."
-                  : "Metrics will appear after the first pipeline validation run."}
+                  ? "Aucune exécution enregistrée."
+                  : "Les métriques apparaîtront après la première validation."}
             </div>
           )}
 
@@ -451,12 +614,12 @@ function PipelineMetricsPanel() {
               <table className="pipeline-metrics-table">
                 <thead>
                   <tr>
-                    <th>Recorded</th>
+                    <th>Date</th>
                     <th>Partition UTC</th>
-                    <th>Read</th>
-                    <th>Valid</th>
-                    <th>Quarantine</th>
-                    <th>Score</th>
+                    <th>Lues</th>
+                    <th>Valides</th>
+                    <th>Rejetées</th>
+                    <th>Qualité</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -483,7 +646,7 @@ function PipelineMetricsPanel() {
         </>
       )}
       <p className="pipeline-note">
-        Quality score = valid rows ÷ rows read × 100. Empty partitions have no score.
+        Qualité = lignes valides ÷ lignes lues × 100.
       </p>
     </article>
   );
@@ -530,7 +693,7 @@ function AirflowLogsPanel() {
       .catch((reason: unknown) => {
         if (controller.signal.aborted) return;
         setRunsError(
-          reason instanceof Error ? reason.message : "Could not load Airflow runs.",
+          reason instanceof Error ? reason.message : "Impossible de charger les exécutions Airflow.",
         );
         setRuns([]);
         setSelectedRunId("");
@@ -568,7 +731,7 @@ function AirflowLogsPanel() {
         if (controller.signal.aborted) return;
         setTasks([]);
         setTasksError(
-          reason instanceof Error ? reason.message : "Could not load task instances.",
+          reason instanceof Error ? reason.message : "Impossible de charger les tâches.",
         );
       })
       .finally(() => {
@@ -602,7 +765,7 @@ function AirflowLogsPanel() {
         if (controller.signal.aborted) return;
         setTaskLog(null);
         setLogError(
-          reason instanceof Error ? reason.message : "Could not load task logs.",
+          reason instanceof Error ? reason.message : "Impossible de charger les journaux.",
         );
       })
       .finally(() => {
@@ -616,7 +779,7 @@ function AirflowLogsPanel() {
       <div className="panel-heading">
         <div>
           <div className="eyebrow">ORCHESTRATION · APACHE AIRFLOW</div>
-          <h2>DAG runs &amp; task logs</h2>
+          <h2>Exécutions du DAG et journaux</h2>
         </div>
         <button
           className="refresh-button"
@@ -625,7 +788,7 @@ function AirflowLogsPanel() {
           disabled={loadingRuns}
         >
           <span className={loadingRuns ? "refresh-icon refresh-icon--loading" : "refresh-icon"}>↻</span>
-          Refresh
+          Actualiser
         </button>
       </div>
 
@@ -638,10 +801,10 @@ function AirflowLogsPanel() {
       ) : loadingRuns && !runs.length ? (
         <div className="airflow-message">Connecting to Airflow…</div>
       ) : !runs.length ? (
-        <div className="airflow-message">No DAG runs found for tanger_med_pipeline.</div>
+        <div className="airflow-message">Aucune exécution trouvée pour tanger_med_pipeline.</div>
       ) : (
         <>
-          <div className="airflow-runs" aria-label="Recent DAG runs">
+          <div className="airflow-runs" aria-label="Exécutions récentes du DAG">
             {runs.map((run) => {
               const runTime = run.logical_date ?? run.execution_date ?? run.start_date;
               return (
@@ -665,15 +828,15 @@ function AirflowLogsPanel() {
           <div className="airflow-task-layout">
             <section className="airflow-task-list" aria-label="Tasks in selected DAG run">
               <div className="airflow-subheading">
-                <strong>Task instances</strong>
+                <strong>Tâches</strong>
                 <span>{tasks.length}</span>
               </div>
               {tasksError ? (
                 <p className="airflow-inline-error">{tasksError}</p>
               ) : loadingTasks && !tasks.length ? (
-                <p className="muted-copy">Loading task instances…</p>
+                <p className="muted-copy">Chargement des tâches…</p>
               ) : !tasks.length ? (
-                <p className="muted-copy">No task instances in this run.</p>
+                <p className="muted-copy">Aucune tâche dans cette exécution.</p>
               ) : (
                 tasks.map((task) => (
                   <button
@@ -695,13 +858,13 @@ function AirflowLogsPanel() {
 
             <section className="airflow-log-view" aria-label="Selected task log">
               <div className="airflow-subheading">
-                <strong>{selectedTaskId || "Task log"}</strong>
-                {selectedTask && <span>Attempt {tryNumber}</span>}
+                <strong>{selectedTaskId || "Journal de tâche"}</strong>
+                {selectedTask && <span>Essai {tryNumber}</span>}
               </div>
               {logError ? (
                 <div className="airflow-log-empty">{logError}</div>
               ) : loadingLog && !taskLog ? (
-                <div className="airflow-log-empty">Loading task log…</div>
+                <div className="airflow-log-empty">Chargement du journal…</div>
               ) : taskLog?.content ? (
                 <>
                   {taskLog.truncated && (
@@ -711,7 +874,7 @@ function AirflowLogsPanel() {
                 </>
               ) : (
                 <div className="airflow-log-empty">
-                  {taskLog ? "No log content returned for this attempt." : "Select a task to view its log."}
+                        {taskLog ? "Aucun journal retourné pour cet essai." : "Sélectionnez une tâche pour voir son journal."}
                 </div>
               )}
             </section>
@@ -722,6 +885,471 @@ function AirflowLogsPanel() {
         Log access requires Airflow API permissions for DAG runs, task instances, and task logs.
       </p>
     </article>
+  );
+}
+
+function PipelineStudio() {
+  const [catalog, setCatalog] = useState<Record<string, PipelineCatalogEntry>>({});
+  const [spec, setSpec] = useState<PipelineSpec | null>(null);
+  const [originalSpec, setOriginalSpec] = useState<PipelineSpec | null>(null);
+  const [history, setHistory] = useState<PipelineHistoryEntry[]>([]);
+  const [selectedId, setSelectedId] = useState("");
+  const [taskStates, setTaskStates] = useState<Record<string, string>>({});
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [message, setMessage] = useState<string | null>(null);
+  const [pollKey, setPollKey] = useState(0);
+
+  const load = useCallback(async (signal?: AbortSignal) => {
+    setLoading(true);
+    const requestSignal = signal ?? new AbortController().signal;
+    try {
+      const [catalogResponse, specResponse, historyResponse] = await Promise.all([
+        fetchApiJson<{ steps: Record<string, PipelineCatalogEntry> }>(
+          "/api/pipeline/catalog",
+          requestSignal,
+        ),
+        fetchApiJson<PipelineSpec>("/api/pipeline/spec", requestSignal),
+        fetchApiJson<{ current_version: number; versions: PipelineHistoryEntry[] }>(
+          "/api/pipeline/history",
+          requestSignal,
+        ),
+      ]);
+      setCatalog(catalogResponse.steps);
+      setSpec(specResponse);
+      setOriginalSpec(specResponse);
+      setHistory(historyResponse.versions);
+      setSelectedId((current) =>
+        specResponse.steps.some((step) => step.id === current)
+          ? current
+          : specResponse.steps[0]?.id ?? "",
+      );
+      setError(null);
+    } catch (reason) {
+      if (signal?.aborted) return;
+      setError(reason instanceof Error ? reason.message : "Impossible de charger le pipeline.");
+    } finally {
+      if (!signal?.aborted) setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void load(controller.signal);
+    return () => controller.abort();
+  }, [load, pollKey]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void fetchApiJson<{ runs: AirflowDagRun[] }>(
+      "/api/airflow/runs?limit=1",
+      controller.signal,
+    )
+      .then(async ({ runs }) => {
+        const latestRun = runs[0];
+        if (!latestRun) {
+          setTaskStates({});
+          return;
+        }
+        const { tasks } = await fetchApiJson<{ tasks: AirflowTaskInstance[] }>(
+          `/api/airflow/runs/${encodeURIComponent(latestRun.dag_run_id)}/tasks`,
+          controller.signal,
+        );
+        setTaskStates(
+          Object.fromEntries(tasks.map((task) => [task.task_id, task.state ?? "unknown"])),
+        );
+      })
+      .catch(() => setTaskStates({}));
+    return () => controller.abort();
+  }, [pollKey]);
+
+  useEffect(() => {
+    if (spec?.airflow_sync.status !== "pending" && spec?.airflow_sync.status !== "unknown") return;
+    const timer = window.setInterval(() => setPollKey((current) => current + 1), 5000);
+    return () => window.clearInterval(timer);
+  }, [spec?.airflow_sync.status]);
+
+  const selectedStep = spec?.steps.find((step) => step.id === selectedId) ?? null;
+  const dirty = JSON.stringify(spec?.steps) !== JSON.stringify(originalSpec?.steps);
+
+  const updateStep = (stepId: string, updater: (step: PipelineStep) => PipelineStep) => {
+    setSpec((current) => current
+      ? { ...current, steps: current.steps.map((step) => step.id === stepId ? updater(step) : step) }
+      : current);
+  };
+
+  const addStep = (type: string) => {
+    if (!spec) return;
+    const entry = catalog[type];
+    if (!entry) return;
+    let id = type;
+    let suffix = 2;
+    while (spec.steps.some((step) => step.id === id)) {
+      id = `${type}_${suffix}`;
+      suffix += 1;
+    }
+    const params: Record<string, number | string | boolean> = {};
+    for (const [name, schema] of Object.entries(entry.params)) {
+      if (schema.default !== null) {
+        params[name] = schema.default;
+      }
+    }
+    const nextStep: PipelineStep = {
+      id,
+      type,
+      params,
+      depends_on: [],
+      enabled: true,
+    };
+    setSpec({ ...spec, steps: [...spec.steps, nextStep] });
+    setSelectedId(id);
+  };
+
+  const removeStep = (step: PipelineStep) => {
+    if (!spec) return;
+    if (catalog[step.type]?.required) return;
+    if (!window.confirm(`Supprimer « ${catalog[step.type]?.label ?? step.id} » ?`)) return;
+    setSpec({
+      ...spec,
+      steps: spec.steps
+        .filter((candidate) => candidate.id !== step.id)
+        .map((candidate) => ({
+          ...candidate,
+          depends_on: candidate.depends_on.filter((dependency) => dependency !== step.id),
+        })),
+    });
+  };
+
+  const save = async () => {
+    if (!spec) return;
+    setSaving(true);
+    setError(null);
+    setMessage(null);
+    try {
+      const response = await fetch("/api/pipeline/spec", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          expected_version: spec.version,
+          steps: spec.steps,
+          actor: "Interface Pipeline",
+          summary: "Modification depuis le Studio",
+        }),
+      });
+      if (!response.ok) {
+        const body = await response.json().catch(() => null);
+        throw new Error(body?.detail?.message ?? body?.detail ?? "Enregistrement impossible.");
+      }
+      const nextSpec = await response.json() as PipelineSpec;
+      setSpec(nextSpec);
+      setOriginalSpec(nextSpec);
+      setMessage("Synchronisation avec Airflow…");
+      setPollKey((current) => current + 1);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Enregistrement impossible.");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const rollback = async () => {
+    if (!spec || !window.confirm("Revenir à la version précédente ?")) return;
+    setSaving(true);
+    setError(null);
+    setMessage(null);
+    try {
+      const response = await fetch("/api/pipeline/rollback", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          expected_version: spec.version,
+          actor: "Interface Pipeline",
+        }),
+      });
+      if (!response.ok) {
+        const body = await response.json().catch(() => null);
+        throw new Error(body?.detail ?? "Retour impossible.");
+      }
+      const nextSpec = await response.json() as PipelineSpec;
+      setSpec(nextSpec);
+      setOriginalSpec(nextSpec);
+      setMessage("Version précédente restaurée.");
+      setPollKey((current) => current + 1);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Retour impossible.");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const syncStatus = spec?.airflow_sync.status;
+
+  return (
+    <article className="panel pipeline-studio-panel">
+      <div className="panel-heading">
+        <div>
+          <div className="eyebrow">CONFIGURATION DU DAG</div>
+          <h2>Studio du pipeline</h2>
+        </div>
+        <span className="panel-count">Version {spec?.version ?? "—"}</span>
+      </div>
+
+      {error && <div className="operation-message operation-message--error" role="alert">{error}</div>}
+      {loading && !spec ? (
+        <div className="airflow-message">Chargement du Studio…</div>
+      ) : spec && (
+        <>
+          <div className="pipeline-studio-toolbar">
+            <button type="button" className="operation-button" onClick={() => {
+              setSpec(originalSpec ? { ...originalSpec, steps: originalSpec.steps.map((step) => ({ ...step, params: { ...step.params }, depends_on: [...step.depends_on] })) } : spec);
+              setMessage(null);
+            }} disabled={!dirty || saving}>
+              Annuler
+            </button>
+            <button type="button" className="operation-button" onClick={() => void rollback()} disabled={saving || history.length < 2}>
+              Revenir à la version précédente
+            </button>
+            <button type="button" className="operation-button operation-button--primary" onClick={() => void save()} disabled={!dirty || saving}>
+              {saving ? "Enregistrement…" : "Enregistrer"}
+            </button>
+          </div>
+
+          {message && (
+            <div className="operation-message operation-message--success" role="status">
+              {syncStatus === "pending" || syncStatus === "unknown"
+                ? "Synchronisation avec Airflow…"
+                : syncStatus === "synchronized"
+                  ? "Pipeline mis à jour ✅"
+                  : message}
+            </div>
+          )}
+
+          <div className="pipeline-studio-grid">
+            <section className="pipeline-graph" aria-label="Graphe du pipeline">
+              <svg
+                viewBox={`0 0 760 ${Math.max(300, Math.ceil(spec.steps.length / 3) * 112 + 24)}`}
+                role="img"
+                aria-label="Dépendances du pipeline"
+              >
+                <defs>
+                  <marker id="pipeline-arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+                    <path d="M0,0 L8,4 L0,8 Z" fill="var(--muted)" />
+                  </marker>
+                </defs>
+                {spec.steps.flatMap((step) => step.depends_on.flatMap((dependency) => {
+                  const sourceIndex = spec.steps.findIndex((candidate) => candidate.id === dependency);
+                  const targetIndex = spec.steps.findIndex((candidate) => candidate.id === step.id);
+                  if (sourceIndex < 0 || targetIndex < 0) return [];
+                  const sourceX = 130 + (sourceIndex % 3) * 250;
+                  const sourceY = 62 + Math.floor(sourceIndex / 3) * 112;
+                  const targetX = 130 + (targetIndex % 3) * 250;
+                  const targetY = 62 + Math.floor(targetIndex / 3) * 112;
+                  const direction = targetX >= sourceX ? 1 : -1;
+                  const startX = sourceX + direction * 98;
+                  const endX = targetX - direction * 98;
+                  const sameRow = Math.floor(sourceIndex / 3) === Math.floor(targetIndex / 3);
+                  const startY = sameRow ? sourceY : sourceY + 40;
+                  const endY = sameRow
+                    ? targetY
+                    : targetY + (targetY >= sourceY ? -40 : 40);
+                  const path = sameRow
+                    ? `M ${startX} ${startY} L ${endX} ${endY}`
+                    : `M ${startX} ${startY} C ${startX} ${(startY + endY) / 2}, ${endX} ${(startY + endY) / 2}, ${endX} ${endY}`;
+                  return [
+                    <path
+                      key={`${dependency}-${step.id}`}
+                      d={path}
+                      markerEnd="url(#pipeline-arrow)"
+                    />,
+                  ];
+                }))}
+                {spec.steps.map((step, index) => {
+                  const state = taskStates[step.id] ?? "not_executed";
+                  const x = 130 + (index % 3) * 250;
+                  const y = 62 + Math.floor(index / 3) * 112;
+                  const labelLines = wrapPipelineLabel(catalog[step.type]?.label ?? step.type);
+                  const firstLabelY = labelLines.length > 1 ? y - 15 : y - 7;
+                  return (
+                    <g
+                      key={step.id}
+                      className={`pipeline-node pipeline-node--${airflowStateClass(state)}${selectedId === step.id ? " is-selected" : ""}`}
+                      role="button"
+                      tabIndex={0}
+                      aria-label={`${catalog[step.type]?.label ?? step.type}, ${step.id}, ${pipelineStateLabel(state)}`}
+                      onClick={() => setSelectedId(step.id)}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter" || event.key === " ") setSelectedId(step.id);
+                      }}
+                    >
+                      <title>{`${step.id} — ${catalog[step.type]?.label ?? step.type}`}</title>
+                      <rect x={x - 98} y={y - 40} width="196" height="80" rx="10" />
+                      <text x={x} y={firstLabelY} textAnchor="middle">
+                        {labelLines.map((line, lineIndex) => (
+                          <tspan key={`${step.id}-label-${lineIndex}`} x={x} dy={lineIndex ? 17 : 0}>
+                            {line}
+                          </tspan>
+                        ))}
+                      </text>
+                      <text className="pipeline-node__state" x={x} y={y + 29} textAnchor="middle">
+                        {step.enabled ? pipelineStateLabel(state) : "Inactif"}
+                      </text>
+                    </g>
+                  );
+                })}
+              </svg>
+              <div className="pipeline-graph-legend">
+                <span><i className="pipeline-node--success" />Succès</span>
+                <span><i className="pipeline-node--failed" />Échec</span>
+                <span><i className="pipeline-node--running" />En cours</span>
+                <span><i className="pipeline-node--inactive" />Inactif</span>
+                <span><i className="pipeline-node--unknown" />Non exécuté</span>
+              </div>
+            </section>
+
+            <aside className="pipeline-palette" aria-label="Étapes disponibles">
+              <strong>Ajouter une étape</strong>
+              <div>
+                {Object.entries(catalog)
+                  .filter(([, entry]) => !entry.required)
+                  .map(([type, entry]) => (
+                    <button type="button" key={type} onClick={() => addStep(type)}>
+                      <span>{entry.label}</span>
+                      <b>+</b>
+                    </button>
+                  ))}
+              </div>
+            </aside>
+
+            {selectedStep && (
+              <section className="pipeline-step-panel" aria-label="Paramètres de l’étape">
+                <div className="pipeline-step-panel__heading">
+                  <div>
+                    <strong>{catalog[selectedStep.type]?.label ?? selectedStep.type}</strong>
+                    <small>{selectedStep.id}</small>
+                  </div>
+                  <button
+                    type="button"
+                    className="operation-button operation-button--danger"
+                    disabled={catalog[selectedStep.type]?.required}
+                    title={catalog[selectedStep.type]?.required ? "Étape obligatoire" : "Supprimer"}
+                    onClick={() => removeStep(selectedStep)}
+                  >
+                    {catalog[selectedStep.type]?.required ? "🔒 Obligatoire" : "Supprimer"}
+                  </button>
+                </div>
+                <p className="pipeline-step-description">
+                  {catalog[selectedStep.type]?.description ?? "Aucune description disponible pour cette tâche."}
+                </p>
+                <div className="pipeline-step-form">
+                  {Object.entries(catalog[selectedStep.type]?.params ?? {}).map(([name, schema]) => (
+                    schema.required || name === "timeout_seconds" || selectedStep.params[name] !== undefined
+                      ? (
+                        <label key={name}>
+                          <span>{schema.label}</span>
+                          {schema.type === "boolean" ? (
+                            <input
+                              type="checkbox"
+                              checked={Boolean(selectedStep.params[name])}
+                              onChange={(event) => updateStep(selectedStep.id, (step) => ({
+                                ...step,
+                                params: { ...step.params, [name]: event.target.checked },
+                              }))}
+                            />
+                          ) : (
+                            <input
+                              type="number"
+                              min={schema.min}
+                              max={schema.max}
+                              step={schema.type === "integer" ? 1 : "any"}
+                              value={String(selectedStep.params[name] ?? "")}
+                              onChange={(event) => {
+                                const raw = event.target.value;
+                                const value = raw === "" ? "" : Number(raw);
+                                updateStep(selectedStep.id, (step) => ({
+                                  ...step,
+                                  params: { ...step.params, [name]: value },
+                                }));
+                              }}
+                            />
+                          )}
+                        </label>
+                      )
+                      : null
+                  ))}
+                </div>
+              </section>
+            )}
+          </div>
+
+          <p className="pipeline-note">
+            Airflow : <strong>{syncStatus === "synchronized" ? "pipeline mis à jour" : syncStatus === "pending" ? "re-lecture en cours" : syncStatus === "unavailable" ? "indisponible" : "statut inconnu"}</strong>
+            {spec.airflow_sync.last_parsed_time && ` · Dernière analyse ${formatTime(spec.airflow_sync.last_parsed_time)}`}
+          </p>
+        </>
+      )}
+    </article>
+  );
+}
+
+function PipelineResultPanels() {
+  const [anomalies, setAnomalies] = useState<PipelineAnomaly[]>([]);
+  const [alerts, setAlerts] = useState<PipelineAlert[]>([]);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    Promise.all([
+      fetchApiJson<{ anomalies: PipelineAnomaly[] }>("/api/pipeline/anomalies?limit=20", controller.signal),
+      fetchApiJson<{ alerts: PipelineAlert[] }>("/api/pipeline/alerts?limit=20", controller.signal),
+    ]).then(([anomalyResponse, alertResponse]) => {
+      setAnomalies(anomalyResponse.anomalies);
+      setAlerts(alertResponse.alerts);
+      setError(null);
+    }).catch((reason) => {
+      if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : "Résultats indisponibles.");
+    });
+    return () => controller.abort();
+  }, []);
+
+  return (
+    <section className="pipeline-results-grid" aria-label="Résultats du pipeline">
+      {error && <div className="operation-message operation-message--error">{error}</div>}
+      <article className="panel">
+        <div className="panel-heading">
+          <div><div className="eyebrow">POSITION</div><h2>Anomalies détectées</h2></div>
+          <span className="panel-count">{anomalies.length}</span>
+        </div>
+        {anomalies.length ? (
+          <div className="pipeline-result-list">
+            {anomalies.slice(0, 8).map((anomaly) => (
+              <div key={`${anomaly.from_event_id}-${anomaly.to_event_id}`}>
+                <strong>{anomaly.mmsi}</strong>
+                <span>{anomaly.implied_speed_knots.toLocaleString("fr-FR", { maximumFractionDigits: 1 })} nœuds</span>
+                <small>{anomaly.partition_date} · {String(anomaly.partition_hour).padStart(2, "0")}:00 UTC</small>
+              </div>
+            ))}
+          </div>
+        ) : <p className="muted-copy">Aucune anomalie disponible.</p>}
+      </article>
+      <article className="panel">
+        <div className="panel-heading">
+          <div><div className="eyebrow">ZONES</div><h2>Alertes</h2></div>
+          <span className="panel-count">{alerts.length}</span>
+        </div>
+        {alerts.length ? (
+          <div className="pipeline-result-list">
+            {alerts.slice(0, 8).map((alert) => (
+              <div key={`${alert.partition_date}-${alert.partition_hour}-${alert.zone_status}`}>
+                <strong>{alert.zone_status}</strong>
+                <span>{alert.vessel_count.toLocaleString("fr-FR")} navires</span>
+                <small>Seuil {alert.threshold.toLocaleString("fr-FR")}</small>
+              </div>
+            ))}
+          </div>
+        ) : <p className="muted-copy">Aucune alerte disponible.</p>}
+      </article>
+    </section>
   );
 }
 
@@ -760,7 +1388,7 @@ function PipelineControls({
       } catch (reason) {
         if (controller.signal.aborted) return;
         setError(
-          reason instanceof Error ? reason.message : "Could not load pipeline job.",
+          reason instanceof Error ? reason.message : "Impossible de charger l’opération.",
         );
       }
     };
@@ -774,18 +1402,18 @@ function PipelineControls({
 
   const startOperation = async (operation: "backfill" | "idempotence") => {
     if (!partitionDate || partitionHour === "") {
-      setError("Enter both a date and a UTC hour before starting.");
+      setError("Indiquez une date et une heure UTC.");
       return;
     }
     const hour = Number(partitionHour);
     if (!Number.isInteger(hour) || hour < 0 || hour > 23) {
-      setError("UTC hour must be between 0 and 23.");
+      setError("L’heure UTC doit être comprise entre 0 et 23.");
       return;
     }
 
     const description = operation === "backfill"
-      ? "Run this partition through validation, PostgreSQL, and transform? The final Gold step drops and rebuilds all Gold tables."
-      : "Load this partition twice to verify PostgreSQL idempotence?";
+      ? "Lancer cette partition dans la validation, PostgreSQL et l’enrichissement ?"
+      : "Charger cette partition deux fois pour vérifier l’idempotence PostgreSQL ?";
     if (!window.confirm(description)) return;
 
     setLoading(true);
@@ -799,12 +1427,12 @@ function PipelineControls({
       });
       if (!response.ok) {
         const body = await response.json().catch(() => null);
-        throw new Error(body?.detail ?? `Could not start operation (${response.status}).`);
+        throw new Error(body?.detail ?? `Impossible de démarrer l’opération (${response.status}).`);
       }
       const startedJob = (await response.json()) as PipelineJob;
       onJobIdChange(startedJob.job_id);
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Could not start operation.");
+      setError(reason instanceof Error ? reason.message : "Impossible de démarrer l’opération.");
     } finally {
       setLoading(false);
     }
@@ -816,8 +1444,7 @@ function PipelineControls({
     <article className="panel pipeline-controls-panel">
       <div className="panel-heading">
         <div>
-          <div className="eyebrow">MANUAL OPERATIONS · UTC</div>
-          <h2>Partition controls</h2>
+          <h2>Contrôles de partition</h2>
         </div>
         <span className="panel-count">Explicit execution</span>
       </div>
@@ -838,7 +1465,7 @@ function PipelineControls({
           />
         </label>
         <label>
-          <span>Hour (UTC)</span>
+          <span>Heure (UTC)</span>
           <input
             type="number"
             min="0"
@@ -859,7 +1486,7 @@ function PipelineControls({
             onClick={() => void startOperation("backfill")}
             disabled={busy}
           >
-            {busy && job?.operation === "backfill" ? "Backfill running…" : "Run backfill"}
+            {busy && job?.operation === "backfill" ? "Backfill en cours…" : "Lancer le backfill"}
           </button>
           <button
             className="operation-button"
@@ -867,7 +1494,7 @@ function PipelineControls({
             onClick={() => void startOperation("idempotence")}
             disabled={busy}
           >
-            {busy && job?.operation === "idempotence" ? "Checking…" : "Test idempotence"}
+            {busy && job?.operation === "idempotence" ? "Vérification…" : "Tester l’idempotence"}
           </button>
         </div>
       </div>
@@ -882,12 +1509,12 @@ function PipelineControls({
         <section className="pipeline-job" aria-live="polite">
           <div className="pipeline-job__heading">
             <div>
-              <strong>{job.operation === "backfill" ? "Partition backfill" : "Idempotence test"}</strong>
+              <strong>{job.operation === "backfill" ? "Backfill de partition" : "Test d’idempotence"}</strong>
               <span>{job.date} · {String(job.hour).padStart(2, "0")}:00 UTC</span>
             </div>
             <span className={`job-state job-state--${job.state}`}>{job.state}</span>
           </div>
-          {job.current_step && <p className="pipeline-job__progress">Current step: {job.current_step}</p>}
+          {job.current_step && <p className="pipeline-job__progress">Étape en cours : {job.current_step}</p>}
           {job.error && <div className="operation-message operation-message--error">{job.error}</div>}
           {job.result?.message && (
             <div className="operation-message operation-message--success">{job.result.message}</div>
@@ -898,7 +1525,7 @@ function PipelineControls({
             >
               First load: <strong>{job.result.first_inserted}</strong> new rows · Second load:{" "}
               <strong>{job.result.second_inserted}</strong> new rows ·{" "}
-              {job.result.idempotent ? "Idempotence verified" : "Idempotence check failed"}
+              {job.result.idempotent ? "Idempotence vérifiée" : "Idempotence non vérifiée"}
             </div>
           )}
           {!!job.steps.length && (
@@ -913,7 +1540,7 @@ function PipelineControls({
             </div>
           )}
           <details className="pipeline-job__logs" open>
-            <summary>Execution logs</summary>
+            <summary>Journal d’exécution</summary>
             <pre>{job.logs || "Waiting for the operation to start…"}</pre>
           </details>
         </section>
@@ -936,14 +1563,14 @@ export default function App() {
       const response = await fetch("/api/dashboard");
       if (!response.ok) {
         const body = await response.json().catch(() => null);
-        throw new Error(body?.detail ?? `Dashboard API returned ${response.status}`);
+        throw new Error(body?.detail ?? `L’API Tableau de bord a répondu ${response.status}`);
       }
       const dashboard = (await response.json()) as DashboardData;
       setData(dashboard);
       setError(null);
       setLastRefresh(new Date());
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Could not load dashboard data.");
+      setError(reason instanceof Error ? reason.message : "Impossible de charger les données.");
     } finally {
       setLoading(false);
     }
@@ -988,7 +1615,7 @@ export default function App() {
             onClick={() => setActivePage("dashboard")}
           >
             <span aria-hidden="true">⌖</span>
-            Dashboard
+            {labels.navigation.dashboard}
           </button>
           <button
             type="button"
@@ -997,7 +1624,7 @@ export default function App() {
             onClick={() => setActivePage("pipeline")}
           >
             <span aria-hidden="true">◇</span>
-            Pipeline
+            {labels.navigation.pipeline}
           </button>
         </nav>
         <div className="sidebar-status"><i /> Local monitoring</div>
@@ -1006,8 +1633,7 @@ export default function App() {
       <main className="app-main">
         <header className="topbar">
           <div className="topbar__context">
-            <span className="eyebrow">{activePage === "dashboard" ? "LIVE OPERATIONS" : "DATA PLATFORM"}</span>
-            <strong>{activePage === "dashboard" ? "Dashboard" : "Pipeline control"}</strong>
+            <strong>{activePage === "dashboard" ? labels.navigation.dashboard : "Contrôle du pipeline"}</strong>
           </div>
           <div className="topbar__right">
             <button
@@ -1018,12 +1644,12 @@ export default function App() {
               onClick={() => setTheme((current) => current === "dark" ? "light" : "dark")}
             >
               <span aria-hidden="true">{theme === "dark" ? "☀" : "☾"}</span>
-              {theme === "dark" ? "Light" : "Dark"}
+              {theme === "dark" ? labels.theme.light : labels.theme.dark}
             </button>
             {activePage === "dashboard" && (
               <button className="refresh-button" onClick={() => void refresh()} disabled={loading}>
                 <span className={loading ? "refresh-icon refresh-icon--loading" : "refresh-icon"}>↻</span>
-                Refresh
+                Actualiser
               </button>
             )}
           </div>
@@ -1033,21 +1659,20 @@ export default function App() {
           <>
             <section className="page-heading">
               <div>
-                <div className="eyebrow">STRAIT OF GIBRALTAR · MOROCCO</div>
-                <h1>Port operations overview</h1>
-                <p>Vessel activity and marine conditions around Tanger Med.</p>
+                <h1>{labels.dashboard.title}</h1>
+                <p>{labels.dashboard.description}</p>
               </div>
               <div className="data-freshness">
                 <span className="data-freshness__dot" />
-                <span>Updated {lastRefresh ? lastRefresh.toLocaleTimeString() : "—"}</span>
+                <span>Actualisé {lastRefresh ? lastRefresh.toLocaleTimeString("fr-FR") : "—"}</span>
                 <span className="data-freshness__separator">·</span>
-                <span>Auto-refresh 60s</span>
+                <span>Actualisation 60 s</span>
               </div>
             </section>
 
             {error && (
               <div className="error-banner" role="alert">
-                <strong>Dashboard data unavailable</strong>
+                <strong>Données du tableau de bord indisponibles</strong>
                 <span>{error}</span>
               </div>
             )}
@@ -1058,32 +1683,56 @@ export default function App() {
               <>
                 <section className="metrics-grid" aria-label="Vessel and weather summary">
                   <article className="metric-card">
-                    <span className="metric-card__label">Vessels on radar</span>
+                    <span className="metric-card__label">{labels.dashboard.vessels}</span>
                     <strong>{data?.vessels.length.toLocaleString() ?? "—"}</strong>
-                    <span className="metric-card__note">Latest known position per vessel</span>
+                    <span className="metric-card__note">Dernière position connue par navire</span>
                     <span className="metric-card__icon metric-card__icon--blue">⌖</span>
                   </article>
                   <article className="metric-card">
-                    <span className="metric-card__label">Average speed</span>
+                    <span className="metric-card__label">{labels.dashboard.averageSpeed}</span>
                     <strong>{formatNumber(averageSpeed)} <small>km/h</small></strong>
-                    <span className="metric-card__note">Across vessels on radar</span>
+                    <span className="metric-card__note">Pour les navires actuellement suivis</span>
                     <span className="metric-card__icon metric-card__icon--green">↗</span>
                   </article>
                   <article className="metric-card">
-                    <span className="metric-card__label">Last AIS update</span>
+                    <span className="metric-card__label">{labels.dashboard.lastUpdate}</span>
                     <strong className="metric-card__time">{formatTime(latestPosition)}</strong>
-                    <span className="metric-card__note">Latest vessel position timestamp</span>
+                    <span className="metric-card__note">Horodatage de la dernière position</span>
                     <span className="metric-card__icon metric-card__icon--amber">◷</span>
                   </article>
                   <article className="metric-card">
-                    <span className="metric-card__label">Marine conditions</span>
+                    <span className="metric-card__label">{labels.dashboard.weather}</span>
                     <strong className="metric-card__condition">
-                      {data?.weather?.conditions ?? "No data"}
+                      {data?.weather?.conditions ?? "Aucune donnée"}
                     </strong>
                     <span className="metric-card__note">
-                      {data?.weather ? `Observed ${formatTime(data.weather.observed_at)}` : "Weather feed"}
+                      {data?.weather ? `Observé ${formatTime(data.weather.observed_at)}` : "Flux météo"}
                     </span>
                     <span className="metric-card__icon metric-card__icon--violet">≈</span>
+                  </article>
+                </section>
+
+                <section className="dashboard-charts-grid" aria-label="Graphiques du tableau de bord">
+                  <article className="panel dashboard-chart-panel">
+                    <div className="panel-heading">
+                      <div><h2>Vitesse des navires</h2></div>
+                    </div>
+                    <SpeedHistogram vessels={data?.vessels ?? []} />
+                  </article>
+                  <article className="panel dashboard-chart-panel">
+                    <div className="panel-heading">
+                      <div><h2>Météo et trafic</h2></div>
+                    </div>
+                    <WeatherTrafficChart
+                      weatherHistory={data?.weather_history ?? []}
+                      traffic={data?.traffic ?? []}
+                    />
+                  </article>
+                  <article className="panel dashboard-chart-panel dashboard-chart-panel--quality">
+                    <div className="panel-heading">
+                      <div><h2>Qualité du pipeline</h2></div>
+                    </div>
+                    <QualityChart />
                   </article>
                 </section>
 
@@ -1092,17 +1741,17 @@ export default function App() {
                     <div className="panel-heading">
                       <div>
                         <div className="eyebrow">LIVE POSITIONS</div>
-                        <h2>Vessel radar</h2>
+                        <h2>{labels.dashboard.radar}</h2>
                       </div>
-                      <span className="panel-count">{data?.vessels.length ?? 0} vessels</span>
+                      <span className="panel-count">{data?.vessels.length ?? 0} navires</span>
                     </div>
                     {data?.vessels.length ? (
                       <VesselMap vessels={data.vessels} />
                     ) : (
                       <div className="empty-state map-empty">
                         <span className="empty-state__icon">⌖</span>
-                        <p>No vessel positions available</p>
-                        <span>Run the AIS pipeline to populate the radar.</span>
+                        <p>{labels.dashboard.noVessels}</p>
+                        <span>Lancez le pipeline AIS pour alimenter le radar.</span>
                       </div>
                     )}
                   </article>
@@ -1111,7 +1760,7 @@ export default function App() {
                     <div className="panel-heading">
                       <div>
                         <div className="eyebrow">OPERATIONAL DISTRIBUTION</div>
-                        <h2>Vessels by zone</h2>
+                        <h2>{labels.dashboard.zones}</h2>
                       </div>
                     </div>
                     <ZonePanel zones={data?.zones ?? []} />
@@ -1119,7 +1768,7 @@ export default function App() {
                     <div className="panel-heading panel-heading--compact">
                       <div>
                         <div className="eyebrow">LATEST OBSERVATION</div>
-                        <h2>Marine conditions</h2>
+                        <h2>{labels.dashboard.weatherTitle}</h2>
                       </div>
                     </div>
                     <WeatherCard weather={data?.weather ?? null} />
@@ -1131,7 +1780,7 @@ export default function App() {
                     <div className="panel-heading">
                       <div>
                         <div className="eyebrow">HISTORICAL ACTIVITY</div>
-                        <h2>Hourly traffic</h2>
+                        <h2>{labels.dashboard.traffic}</h2>
                       </div>
                       <span className="panel-count">{data?.traffic.length ?? 0} hours</span>
                     </div>
@@ -1141,7 +1790,7 @@ export default function App() {
                     <div className="panel-heading">
                       <div>
                         <div className="eyebrow">FLEET SNAPSHOT</div>
-                        <h2>Latest vessel details</h2>
+                        <h2>{labels.dashboard.latestDetails}</h2>
                       </div>
                       <span className="panel-count">Top 10</span>
                     </div>
@@ -1156,17 +1805,20 @@ export default function App() {
             <section className="page-heading">
               <div>
                 <div className="eyebrow">ORCHESTRATION · APACHE AIRFLOW</div>
-                <h1>Pipeline operations</h1>
-                <p>Inspect pipeline outputs, run a partition backfill, or verify Silver load idempotence.</p>
+                <h1>Contrôle du pipeline</h1>
+                <p>Configurer les étapes, lancer une partition ou consulter Airflow.</p>
               </div>
             </section>
-            {data?.pipeline && <PipelinePanel pipeline={data.pipeline} />}
+            <PipelineStudio />
             <PipelineControls
               jobId={pipelineJobId}
               onJobIdChange={setPipelineJobId}
             />
             <section className="pipeline-monitoring-grid" aria-label="Pipeline monitoring">
               <PipelineMetricsPanel />
+              <PipelineResultPanels />
+            </section>
+            <section className="pipeline-monitoring-grid pipeline-monitoring-grid--logs" aria-label="Logs Airflow">
               <AirflowLogsPanel />
             </section>
           </>

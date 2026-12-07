@@ -8,3 +8,4 @@ dashboard/frontend/dist/
 airflow/logs/
 data/*
 !data/sample_ais.jsonl
+/ss

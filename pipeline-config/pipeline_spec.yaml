@@ -1,0 +1,42 @@
+version: 3
+steps:
+- id: validate_bronze_to_silver
+  type: validate
+  params:
+    timeout_seconds: 0
+  depends_on: []
+  enabled: true
+- id: record_pipeline_metrics
+  type: record_metrics
+  params:
+    timeout_seconds: 0
+  depends_on:
+  - validate_bronze_to_silver
+  enabled: true
+- id: load_silver_to_postgres
+  type: load_silver
+  params:
+    timeout_seconds: 0
+  depends_on:
+  - record_pipeline_metrics
+  enabled: true
+- id: transform_enrich
+  type: transform
+  params:
+    timeout_seconds: 0
+  depends_on:
+  - load_silver_to_postgres
+  enabled: true
+- id: build_gold
+  type: gold
+  params:
+    timeout_seconds: 0
+  depends_on:
+  - transform_enrich
+  enabled: true
+- id: fetch_weather
+  type: weather
+  params:
+    timeout_seconds: 0
+  depends_on: []
+  enabled: true
