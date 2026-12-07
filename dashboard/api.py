@@ -1,4 +1,6 @@
 import base64
+import copy
+import json
 import logging
 import os
 import re
@@ -16,9 +18,25 @@ from urllib.request import Request, urlopen
 
 import psycopg2
 from fastapi import FastAPI, HTTPException, Query, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictInt
 
 from consumer.db_config import connect
+from consumer.pipeline_catalog import (
+    PIPELINE_CATALOG,
+    PIPELINE_SPEC_PATH,
+    PipelineSpecError,
+)
+from consumer.pipeline_spec_store import (
+    PIPELINE_HISTORY_DIR,
+    InvalidPipelineMetadataError,
+    InvalidPipelineSpecError,
+    NoPreviousPipelineVersion,
+    SpecVersionConflict,
+    get_pipeline_history,
+    get_pipeline_state,
+    rollback_pipeline_spec,
+    save_pipeline_spec,
+)
 
 logger = logging.getLogger(__name__)
 app = FastAPI(title="Tanger Med Live Radar API", version="1.0.0")
@@ -47,6 +65,18 @@ _active_pipeline_job_id = None
 class PartitionRequest(BaseModel):
     date: Date
     hour: int = Field(ge=0, le=23)
+
+
+class PipelineSpecUpdate(BaseModel):
+    expected_version: StrictInt = Field(ge=1)
+    steps: list[dict]
+    actor: str = Field(default="api", min_length=1, max_length=100)
+    summary: str = Field(min_length=1, max_length=500)
+
+
+class PipelineRollbackRequest(BaseModel):
+    expected_version: StrictInt = Field(ge=1)
+    actor: str = Field(default="api", min_length=1, max_length=100)
 
 
 class AirflowAPIError(Exception):
@@ -103,6 +133,238 @@ def _airflow_get_json(path, params=None):
 
 def _raise_airflow_unavailable(exc):
     raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+def _airflow_parse_status(saved_at):
+    response = {
+        "status": "unknown",
+        "last_parsed_time": None,
+        "spec_saved_at": saved_at,
+    }
+    if saved_at is None:
+        return response
+
+    dag_id = quote(AIRFLOW_DAG_ID, safe="")
+    try:
+        details = _airflow_get_json(f"/dags/{dag_id}/details")
+    except AirflowAPIError as exc:
+        return {
+            **response,
+            "status": "unavailable",
+            "detail": str(exc),
+        }
+    if not isinstance(details, dict):
+        return {
+            **response,
+            "status": "unavailable",
+            "detail": "Airflow returned an unexpected DAG details response.",
+        }
+
+    last_parsed_time = details.get("last_parsed_time")
+    if not isinstance(last_parsed_time, str) or not last_parsed_time:
+        return {
+            **response,
+            "status": "unavailable",
+            "detail": "Airflow does not expose last_parsed_time for this DAG.",
+        }
+    try:
+        parsed_at = datetime.fromisoformat(
+            last_parsed_time.replace("Z", "+00:00")
+        )
+        saved_time = datetime.fromisoformat(saved_at.replace("Z", "+00:00"))
+    except ValueError:
+        logger.warning("Airflow or pipeline spec returned an invalid timestamp.")
+        return {
+            **response,
+            "status": "unavailable",
+            "detail": "Airflow returned an invalid last_parsed_time.",
+        }
+
+    if parsed_at.tzinfo is None:
+        parsed_at = parsed_at.replace(tzinfo=timezone.utc)
+    if saved_time.tzinfo is None:
+        saved_time = saved_time.replace(tzinfo=timezone.utc)
+    return {
+        **response,
+        "status": "synchronized" if parsed_at >= saved_time else "pending",
+        "last_parsed_time": last_parsed_time,
+    }
+
+
+def _pipeline_spec_response(state):
+    return {
+        **state["spec"],
+        "saved_at": state["metadata"]["saved_at"],
+        "actor": state["metadata"]["actor"],
+        "summary": state["metadata"]["summary"],
+        "airflow_sync": _airflow_parse_status(
+            state["metadata"]["saved_at"]
+        ),
+    }
+
+
+def _raise_pipeline_store_error(exc):
+    logger.exception("Could not read or write pipeline spec")
+    raise HTTPException(
+        status_code=500,
+        detail="Could not read or write the pipeline specification.",
+    ) from exc
+
+
+@app.get("/api/pipeline/catalog")
+def pipeline_catalog():
+    return {"steps": copy.deepcopy(PIPELINE_CATALOG)}
+
+
+@app.get("/api/pipeline/spec")
+def get_pipeline_spec():
+    try:
+        state = get_pipeline_state(PIPELINE_SPEC_PATH, PIPELINE_HISTORY_DIR)
+    except (OSError, PipelineSpecError) as exc:
+        _raise_pipeline_store_error(exc)
+    return _pipeline_spec_response(state)
+
+
+@app.put("/api/pipeline/spec")
+def update_pipeline_spec(request: PipelineSpecUpdate):
+    try:
+        state = save_pipeline_spec(
+            request.steps,
+            expected_version=request.expected_version,
+            actor=request.actor,
+            summary=request.summary,
+            spec_path=PIPELINE_SPEC_PATH,
+            history_dir=PIPELINE_HISTORY_DIR,
+        )
+    except SpecVersionConflict as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "message": "Pipeline spec changed; reload it before saving.",
+                "current_version": exc.current_version,
+            },
+        ) from exc
+    except (InvalidPipelineSpecError, InvalidPipelineMetadataError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except (OSError, PipelineSpecError) as exc:
+        _raise_pipeline_store_error(exc)
+    return _pipeline_spec_response(state)
+
+
+@app.get("/api/pipeline/history")
+def pipeline_history():
+    try:
+        return get_pipeline_history(PIPELINE_SPEC_PATH, PIPELINE_HISTORY_DIR)
+    except (OSError, PipelineSpecError) as exc:
+        _raise_pipeline_store_error(exc)
+
+
+@app.get("/api/pipeline/anomalies")
+def pipeline_anomalies(limit: int = Query(default=50, ge=1, le=200)):
+    try:
+        conn = connect()
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    "SELECT to_regclass('public.silver_anomalies');"
+                )
+                if cursor.fetchone()[0] is None:
+                    return {"initialized": False, "anomalies": []}
+                cursor.execute(
+                    """
+                    SELECT mmsi, from_event_id, to_event_id,
+                           from_event_time, to_event_time,
+                           distance_km, duration_seconds,
+                           implied_speed_knots, partition_date, partition_hour
+                    FROM silver_anomalies
+                    ORDER BY partition_date DESC, partition_hour DESC,
+                             implied_speed_knots DESC
+                    LIMIT %s;
+                    """,
+                    (limit,),
+                )
+                columns = [column[0] for column in cursor.description]
+                return {
+                    "initialized": True,
+                    "anomalies": [
+                        dict(zip(columns, row))
+                        for row in cursor.fetchall()
+                    ],
+                }
+        finally:
+            conn.close()
+    except psycopg2.Error as exc:
+        logger.exception("Could not read silver anomalies")
+        raise HTTPException(
+            status_code=500,
+            detail="Could not read detected position anomalies.",
+        ) from exc
+
+
+@app.get("/api/pipeline/alerts")
+def pipeline_alerts(limit: int = Query(default=50, ge=1, le=200)):
+    try:
+        conn = connect()
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    "SELECT to_regclass('public.pipeline_alerts');"
+                )
+                if cursor.fetchone()[0] is None:
+                    return {"initialized": False, "alerts": []}
+                cursor.execute(
+                    """
+                    SELECT partition_date, partition_hour, zone_status,
+                           vessel_count, threshold, recorded_at
+                    FROM pipeline_alerts
+                    ORDER BY partition_date DESC, partition_hour DESC,
+                             recorded_at DESC
+                    LIMIT %s;
+                    """,
+                    (limit,),
+                )
+                columns = [column[0] for column in cursor.description]
+                return {
+                    "initialized": True,
+                    "alerts": [
+                        dict(zip(columns, row))
+                        for row in cursor.fetchall()
+                    ],
+                }
+        finally:
+            conn.close()
+    except psycopg2.Error as exc:
+        logger.exception("Could not read pipeline alerts")
+        raise HTTPException(
+            status_code=500,
+            detail="Could not read pipeline zone alerts.",
+        ) from exc
+
+
+@app.post("/api/pipeline/rollback")
+def rollback_pipeline(request: PipelineRollbackRequest):
+    try:
+        state = rollback_pipeline_spec(
+            expected_version=request.expected_version,
+            actor=request.actor,
+            spec_path=PIPELINE_SPEC_PATH,
+            history_dir=PIPELINE_HISTORY_DIR,
+        )
+    except SpecVersionConflict as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "message": "Pipeline spec changed; reload it before rollback.",
+                "current_version": exc.current_version,
+            },
+        ) from exc
+    except NoPreviousPipelineVersion as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except InvalidPipelineMetadataError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except (OSError, PipelineSpecError) as exc:
+        _raise_pipeline_store_error(exc)
+    return _pipeline_spec_response(state)
 
 
 def _read_rows(cursor, query):
@@ -169,7 +431,7 @@ def dashboard_data():
                            wave_height_m, wave_period_s, conditions
                     FROM weather_observations
                     ORDER BY observed_at DESC
-                    LIMIT 1;
+                    LIMIT 168;
                     """,
                 )
                 pipeline_stages = _read_rows(
@@ -211,6 +473,7 @@ def dashboard_data():
         "zones": zones,
         "traffic": traffic,
         "weather": weather_rows[0] if weather_rows else None,
+        "weather_history": list(reversed(weather_rows)),
         "pipeline": {
             "schedule": "Hourly via Airflow",
             "contract": "Dynamic YAML contract with quarantine",
@@ -252,6 +515,54 @@ def pipeline_metrics(limit: int = Query(default=20, ge=1, le=100)):
             detail="Could not read pipeline metrics from PostgreSQL",
         ) from exc
     return {"initialized": True, "metrics": metrics}
+
+
+@app.get("/api/pipeline/quarantine-reasons")
+def quarantine_reasons(limit: int = Query(default=50, ge=1, le=500)):
+    from collections import Counter
+
+    quarantine_dir = PIPELINE_PROJECT_DIR / "data" / "quarantine"
+    counts = Counter()
+    if not quarantine_dir.is_dir():
+        return {"initialized": False, "reasons": []}
+
+    try:
+        files = sorted(
+            quarantine_dir.glob("date=*/hour=*/quarantine.jsonl"),
+            reverse=True,
+        )
+        for file_path in files:
+            with file_path.open("r", encoding="utf-8") as stream:
+                for line in stream:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        record = json.loads(line)
+                    except json.JSONDecodeError:
+                        counts["invalid_json"] += 1
+                        continue
+                    reasons = record.get("_reasons", [])
+                    if isinstance(reasons, list):
+                        for reason in reasons:
+                            if isinstance(reason, str):
+                                counts[reason.split(":")[0]] += 1
+            if sum(counts.values()) >= limit:
+                break
+    except (OSError, UnicodeError) as exc:
+        logger.exception("Could not read quarantine reason files")
+        raise HTTPException(
+            status_code=500,
+            detail="Impossible de lire les motifs de quarantaine.",
+        ) from exc
+
+    return {
+        "initialized": True,
+        "reasons": [
+            {"reason": reason, "count": count}
+            for reason, count in counts.most_common(limit)
+        ],
+    }
 
 
 @app.get("/api/airflow/runs")

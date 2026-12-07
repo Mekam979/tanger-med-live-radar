@@ -34,9 +34,12 @@ services:
       AIRFLOW_USERNAME: ${AIRFLOW_ADMIN_USERNAME:-}
       AIRFLOW_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD:-}
       PIPELINE_PROJECT_DIR: /app/project
+      PIPELINE_HISTORY_DIR: /app/project/data/pipeline-history
+      PYTHONPATH: /app/project
     volumes:
       - ./consumer:/app/project/consumer:ro
       - ./contracts:/app/project/contracts:ro
+      - ./pipeline-config:/app/project/pipeline-config
       - ./data:/app/project/data
     depends_on:
       warehouse:
