@@ -78,7 +78,21 @@ docker compose up --build -d
 # Documentation API : http://localhost:8000/docs
 ```
 
-Dans la sidebar, **Dashboard** garde les KPI et graphiques; **Pipeline** regroupe le graphe, les logs Airflow et les contrôles manuels. Sur Pipeline, sélectionne une date et une heure UTC, puis :
+Dans la sidebar, **Tableau de bord** affiche le radar, les filtres par zone, les indicateurs et les graphiques. **Pipeline** ouvre le **Studio du pipeline** : tu peux ajouter, paramétrer et supprimer les étapes optionnelles, enregistrer les changements ou revenir à la version précédente. Les étapes obligatoires restent verrouillées. Le Studio indique quand Airflow a rechargé le DAG; les anomalies, alertes, contrôles de partition et logs sont aussi visibles sur cette page.
+
+Pour arrêter les conteneurs sans supprimer la base de données ni les autres données :
+
+```powershell
+# Stack du dashboard, de l'API et de PostgreSQL
+docker compose stop
+
+# Stack Airflow séparée (si elle a été démarrée)
+docker compose --env-file .env -f airflow/docker-compose.yml stop
+```
+
+Ne rajoute pas `-v` à une commande `down` : cela supprimerait les volumes de données. Pour redémarrer, relance les commandes `docker compose up` correspondantes.
+
+Sur **Pipeline**, sélectionne une date et une heure UTC, puis :
 
 - **Run backfill** exécute `validate.py`, `record_metrics.py`, `load_silver.py`, `transform.py` et `gold.py` pour cette partition. Cela écrit dans les dossiers Silver/quarantaine et dans PostgreSQL; `gold.py` supprime puis reconstruit les tables Gold globales (comportement existant).
 - **Test idempotence** exécute `load_silver.py` deux fois pour la même partition, puis affiche les lignes insérées lors des deux passages. Le second résultat attendu est `0`.
