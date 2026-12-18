@@ -16,14 +16,15 @@ import os
 import sys
 
 if __package__:
+    from .db_config import connect
     from .partition import parse_partition_args, partition_glob
 else:
+    from db_config import connect
     from partition import parse_partition_args, partition_glob
 
 try:
     import psycopg2  # noqa: F401
     from psycopg2.extras import Json
-    from db_config import connect
 except ImportError:
     print("Module 'psycopg2' manquant. Lance : pip install psycopg2-binary")
     sys.exit(1)
@@ -102,32 +103,34 @@ def main(partition=None):
         print("Erreur :", e)
         return
 
-    with conn:
-        with conn.cursor() as cur:
-            cur.execute(CREATE_TABLE)
-            for statement in MIGRATE_TABLE_STATEMENTS:
-                cur.execute(statement)
-            cur.execute("SELECT count(*) FROM silver_positions;")
-            inserted_before = cur.fetchone()[0]
-            for r in rows:
-                cur.execute(INSERT, (
-                    r.get("event_id"), r.get("event_time"), r.get("source"),
-                    r.get("ingestion_source", "live"),
-                    r.get("mmsi"), r.get("msg_type"), r.get("lat"), r.get("lon"),
-                    r.get("sog_knots"), r.get("cog_deg"), r.get("heading_deg"),
-                    r.get("nav_status"), r.get("contract_version"),
-                    Json(r.get("contract_fields") or {}),
-                ))
-            cur.execute("SELECT count(*) FROM silver_positions;")
-            total = cur.fetchone()[0]
-            cur.execute("SELECT count(DISTINCT mmsi) FROM silver_positions;")
-            vessels = cur.fetchone()[0]
-            cur.execute("""
-                SELECT mmsi, count(*) AS positions
-                FROM silver_positions GROUP BY mmsi ORDER BY positions DESC LIMIT 5;
-            """)
-            top = cur.fetchall()
-    conn.close()
+    try:
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute(CREATE_TABLE)
+                for statement in MIGRATE_TABLE_STATEMENTS:
+                    cur.execute(statement)
+                cur.execute("SELECT count(*) FROM silver_positions;")
+                inserted_before = cur.fetchone()[0]
+                for r in rows:
+                    cur.execute(INSERT, (
+                        r.get("event_id"), r.get("event_time"), r.get("source"),
+                        r.get("ingestion_source", "live"),
+                        r.get("mmsi"), r.get("msg_type"), r.get("lat"), r.get("lon"),
+                        r.get("sog_knots"), r.get("cog_deg"), r.get("heading_deg"),
+                        r.get("nav_status"), r.get("contract_version"),
+                        Json(r.get("contract_fields") or {}),
+                    ))
+                cur.execute("SELECT count(*) FROM silver_positions;")
+                total = cur.fetchone()[0]
+                cur.execute("SELECT count(DISTINCT mmsi) FROM silver_positions;")
+                vessels = cur.fetchone()[0]
+                cur.execute("""
+                    SELECT mmsi, count(*) AS positions
+                    FROM silver_positions GROUP BY mmsi ORDER BY positions DESC LIMIT 5;
+                """)
+                top = cur.fetchall()
+    finally:
+        conn.close()
 
     print("=" * 60)
     print(f"Nouvelles lignes inserees : {total - inserted_before}")

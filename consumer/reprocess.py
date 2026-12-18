@@ -116,6 +116,8 @@ def run_stage(stage_name, script_name, partition=None):
         cwd=str(ROOT),
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=1800,
         check=False,
     )

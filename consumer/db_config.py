@@ -6,8 +6,16 @@ Dans Airflow (conteneur), on surcharge par variables d'environnement :
 Ainsi le MEME code tourne en local et dans Airflow sans modification.
 """
 import os
+from pathlib import Path
 
 import psycopg2
+
+try:
+    from dotenv import load_dotenv
+
+    load_dotenv(Path(__file__).resolve().parents[1] / ".env", override=False)
+except ImportError:
+    pass
 
 DB = dict(
     host=os.environ.get("PGHOST", "localhost"),

@@ -21,13 +21,14 @@ from collections import Counter
 from dataclasses import dataclass
 
 if __package__:
+    from .db_config import connect
     from .partition import parse_partition_args, partition_glob
 else:
+    from db_config import connect
     from partition import parse_partition_args, partition_glob
 
 try:
     import psycopg2  # noqa: F401
-    from db_config import connect
 except ImportError:
     print("Module 'psycopg2' manquant. Lance : pip install psycopg2-binary")
     sys.exit(1)
@@ -177,7 +178,7 @@ def haversine_km(
     dlat = math.radians(lat - ref_lat)
     dlon = math.radians(lon - ref_lon)
     a = math.sin(dlat / 2) ** 2 + math.cos(math.radians(ref_lat)) * math.cos(math.radians(lat)) * math.sin(dlon / 2) ** 2
-    return 2 * earth_radius_km * math.asin(math.sqrt(a))
+    return 2 * earth_radius_km * math.asin(math.sqrt(min(1.0, max(0.0, a))))
 
 
 def classify(distance_km, sog_knots, nav_status, rules=DEFAULT_RULES):
@@ -236,6 +237,7 @@ def main(partition=None):
             f"Aucun evenement Silver a enrichir pour "
             f"{partition.date} heure {partition.hour}."
         )
+        return
 
     try:
         conn = connect()
@@ -243,30 +245,30 @@ def main(partition=None):
         print("Connexion PostgreSQL impossible. 'docker compose up -d' est-il lance ?")
         print("Erreur :", e)
         return
-    with conn:
-        with conn.cursor() as cur:
-            cur.execute(CREATE_TABLE)
-            select_sql = (
-                "SELECT event_id, event_time, mmsi, lat, lon, sog_knots, nav_status "
-                "FROM silver_positions"
-            )
-            if event_ids == []:
-                rows = []
-            elif event_ids is None:
-                cur.execute(select_sql + ";")
-                rows = cur.fetchall()
-            else:
-                cur.execute(select_sql + " WHERE event_id = ANY(%s);", (event_ids,))
-                rows = cur.fetchall()
-            print(f"{len(rows)} positions Silver a enrichir.")
-            statuses = Counter()
-            for row in rows:
-                enriched = enrich(row, rules)
-                statuses[enriched[-1]] += 1
-                cur.execute(UPSERT, enriched)
-            cur.execute("SELECT count(*) FROM silver_enriched;")
-            total = cur.fetchone()[0]
-    conn.close()
+    try:
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute(CREATE_TABLE)
+                select_sql = (
+                    "SELECT event_id, event_time, mmsi, lat, lon, sog_knots, nav_status "
+                    "FROM silver_positions"
+                )
+                if event_ids is None:
+                    cur.execute(select_sql + ";")
+                    rows = cur.fetchall()
+                else:
+                    cur.execute(select_sql + " WHERE event_id = ANY(%s);", (event_ids,))
+                    rows = cur.fetchall()
+                print(f"{len(rows)} positions Silver a enrichir.")
+                statuses = Counter()
+                for row in rows:
+                    enriched = enrich(row, rules)
+                    statuses[enriched[-1]] += 1
+                    cur.execute(UPSERT, enriched)
+                cur.execute("SELECT count(*) FROM silver_enriched;")
+                total = cur.fetchone()[0]
+    finally:
+        conn.close()
     print("=" * 60)
     print(f"Total silver_enriched : {total}")
     print("Repartition par zone_status :")

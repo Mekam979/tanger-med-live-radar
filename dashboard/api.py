@@ -1,23 +1,27 @@
 import base64
 import copy
+import hashlib
+import hmac
 import json
 import logging
 import os
 import re
+import secrets
 import subprocess
 import sys
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from datetime import date as Date
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
 import psycopg2
-from fastapi import FastAPI, HTTPException, Query, status
+from fastapi import FastAPI, HTTPException, Query, Request as FastAPIRequest, Response, status
 from pydantic import BaseModel, Field, StrictInt
 
 from consumer.db_config import connect
@@ -39,7 +43,6 @@ from consumer.pipeline_spec_store import (
 )
 
 logger = logging.getLogger(__name__)
-app = FastAPI(title="Tanger Med Live Radar API", version="1.0.0")
 AIRFLOW_API_URL = os.environ.get(
     "AIRFLOW_API_URL", "http://host.docker.internal:8081/api/v1"
 ).rstrip("/")
@@ -60,6 +63,116 @@ _pipeline_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pipel
 _pipeline_lock = threading.Lock()
 _pipeline_jobs = {}
 _active_pipeline_job_id = None
+AUTO_PIPELINE_SECONDS = max(0, int(os.environ.get("AUTO_PIPELINE_SECONDS", "0") or "0"))
+AUTO_WEATHER_SECONDS = max(60, int(os.environ.get("AUTO_WEATHER_SECONDS", "900") or "900"))
+
+
+def _run_script_quiet(script_name, extra_args=()):
+    command = [
+        sys.executable,
+        str(PIPELINE_PROJECT_DIR / "consumer" / script_name),
+        *extra_args,
+    ]
+    completed = subprocess.run(
+        command,
+        cwd=str(PIPELINE_PROJECT_DIR),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=PIPELINE_JOB_TIMEOUT_SECONDS,
+        check=False,
+    )
+    output = "\n".join(part for part in (completed.stdout, completed.stderr) if part).strip()
+    if completed.returncode != 0 or "Connexion PostgreSQL impossible" in output:
+        logger.warning("Auto-sync %s failed (rc=%s): %s", script_name, completed.returncode, output[-400:])
+        return False
+    return True
+
+
+def _auto_pipeline_loop(interval_seconds, stop_event):
+    consumer_proc = None
+    last_weather_at = 0.0
+    consumer_script = str(PIPELINE_PROJECT_DIR / "consumer" / "ais_consumer.py")
+
+    def ensure_consumer():
+        nonlocal consumer_proc
+        if consumer_proc is not None and consumer_proc.poll() is None:
+            return
+        consumer_proc = subprocess.Popen(
+            [sys.executable, consumer_script],
+            cwd=str(PIPELINE_PROJECT_DIR),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        logger.info("Auto-sync started ais_consumer.py (pid=%s)", consumer_proc.pid)
+
+    try:
+        ensure_consumer()
+        if stop_event.wait(10):
+            return
+        while not stop_event.is_set():
+            ensure_consumer()
+            with _pipeline_lock:
+                busy = _active_pipeline_job_id is not None
+            if not busy:
+                now = datetime.now(timezone.utc)
+                date_str = now.strftime("%Y-%m-%d")
+                hour_str = now.strftime("%H")
+                bronze_file = (
+                    PIPELINE_PROJECT_DIR
+                    / "data"
+                    / "bronze"
+                    / f"date={date_str}"
+                    / f"hour={hour_str}"
+                    / "events.jsonl"
+                )
+                if bronze_file.is_file():
+                    part_args = ("--date", date_str, "--hour", hour_str)
+                    for key in ("validate", "record_metrics", "load_silver", "transform", "gold"):
+                        if stop_event.is_set():
+                            break
+                        if not _run_script_quiet(PIPELINE_SCRIPTS[key], part_args):
+                            break
+                if not stop_event.is_set() and (now.timestamp() - last_weather_at) >= AUTO_WEATHER_SECONDS:
+                    if _run_script_quiet("weather.py"):
+                        last_weather_at = now.timestamp()
+            stop_event.wait(interval_seconds)
+    finally:
+        if consumer_proc is not None and consumer_proc.poll() is None:
+            consumer_proc.terminate()
+            try:
+                consumer_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                consumer_proc.kill()
+
+
+@asynccontextmanager
+async def _app_lifespan(_app: FastAPI):
+    stop_event = threading.Event()
+    worker = None
+    if AUTO_PIPELINE_SECONDS > 0:
+        worker = threading.Thread(
+            target=_auto_pipeline_loop,
+            args=(AUTO_PIPELINE_SECONDS, stop_event),
+            name="auto-pipeline",
+            daemon=True,
+        )
+        worker.start()
+    try:
+        yield
+    finally:
+        stop_event.set()
+        if worker is not None:
+            worker.join(timeout=10)
+
+
+app = FastAPI(title="Tanger Med Live Radar API", version="1.0.0", lifespan=_app_lifespan)
+
+
+class LoginRequest(BaseModel):
+    username: str = Field(min_length=1, max_length=100)
+    password: str = Field(min_length=1, max_length=200)
 
 
 class PartitionRequest(BaseModel):
@@ -123,8 +236,6 @@ def _airflow_get(path, params=None):
 
 
 def _airflow_get_json(path, params=None):
-    import json
-
     try:
         return json.loads(_airflow_get(path, params))
     except ValueError as exc:
@@ -373,6 +484,199 @@ def _read_rows(cursor, query):
     return [dict(zip(columns, row)) for row in cursor.fetchall()]
 
 
+SESSION_COOKIE_NAME = "radar_session"
+SESSION_TTL_HOURS = 24
+
+
+def _verify_scrypt_password(password: str, stored_hash: str) -> bool:
+    try:
+        alg, n_str, r_str, p_str, salt_hex, digest_hex = stored_hash.split("$")
+        if alg != "scrypt":
+            return False
+        salt = bytes.fromhex(salt_hex)
+        expected = bytes.fromhex(digest_hex)
+        derived = hashlib.scrypt(
+            password.encode("utf-8"),
+            salt=salt,
+            n=int(n_str),
+            r=int(r_str),
+            p=int(p_str),
+            dklen=len(expected),
+        )
+        return hmac.compare_digest(derived, expected)
+    except (ValueError, TypeError):
+        return False
+
+
+def _hash_session_token(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _log_auth_event(cur, username: str | None, event_type: str, client_ip: str | None, detail: str):
+    cur.execute(
+        """
+        INSERT INTO auth_audit_log (event_time, username, event_type, client_ip, detail)
+        VALUES (NOW(), %s, %s, %s, %s);
+        """,
+        (username, event_type, client_ip, detail),
+    )
+
+
+@app.post("/api/auth/login")
+def auth_login(payload: LoginRequest, request: FastAPIRequest, response: Response):
+    username = payload.username.strip()
+    client_ip = request.client.host if request.client else None
+    user_agent = request.headers.get("user-agent", "")[:500]
+    conn = None
+    try:
+        conn = connect()
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT id, username, full_name, role, password_hash, is_active
+                    FROM users
+                    WHERE username = %s;
+                    """,
+                    (username,),
+                )
+                row = cur.fetchone()
+                if not row or not row[5] or not _verify_scrypt_password(payload.password, row[4]):
+                    _log_auth_event(cur, username, "login_failed", client_ip, "Invalid credentials")
+                    raise HTTPException(
+                        status_code=status.HTTP_401_UNAUTHORIZED,
+                        detail="Invalid username or password.",
+                    )
+
+                user_id, db_username, full_name, role, _, _ = row
+                token = secrets.token_urlsafe(32)
+                token_hash = _hash_session_token(token)
+                expires_at = datetime.now(timezone.utc) + timedelta(hours=SESSION_TTL_HOURS)
+                cur.execute(
+                    """
+                    INSERT INTO user_sessions (token_hash, user_id, created_at, expires_at, last_seen_at, user_agent)
+                    VALUES (%s, %s, NOW(), %s, NOW(), %s);
+                    """,
+                    (token_hash, user_id, expires_at, user_agent),
+                )
+                cur.execute(
+                    "UPDATE users SET last_login_at = NOW() WHERE id = %s;",
+                    (user_id,),
+                )
+                _log_auth_event(cur, db_username, "login_success", client_ip, "Session created")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Auth login failed")
+        raise HTTPException(status_code=503, detail=f"Auth database error: {exc}") from exc
+    finally:
+        if conn is not None:
+            conn.close()
+
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=token,
+        httponly=True,
+        samesite="lax",
+        max_age=SESSION_TTL_HOURS * 3600,
+        path="/",
+    )
+    return {
+        "user": {
+            "id": user_id,
+            "username": db_username,
+            "full_name": full_name,
+            "role": role,
+        }
+    }
+
+
+@app.get("/api/auth/me")
+def auth_me(request: FastAPIRequest):
+    token = request.cookies.get(SESSION_COOKIE_NAME)
+    if not token:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Not authenticated.")
+    token_hash = _hash_session_token(token)
+    conn = None
+    try:
+        conn = connect()
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT u.id, u.username, u.full_name, u.role
+                    FROM user_sessions s
+                    JOIN users u ON u.id = s.user_id
+                    WHERE s.token_hash = %s
+                      AND s.expires_at > NOW()
+                      AND u.is_active = TRUE;
+                    """,
+                    (token_hash,),
+                )
+                row = cur.fetchone()
+                if not row:
+                    raise HTTPException(
+                        status_code=status.HTTP_401_UNAUTHORIZED,
+                        detail="Session expired or invalid.",
+                    )
+                cur.execute(
+                    "UPDATE user_sessions SET last_seen_at = NOW() WHERE token_hash = %s;",
+                    (token_hash,),
+                )
+                return {
+                    "authenticated": True,
+                    "user": {
+                        "id": row[0],
+                        "username": row[1],
+                        "full_name": row[2],
+                        "role": row[3],
+                    },
+                }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Auth session lookup failed")
+        raise HTTPException(status_code=503, detail=f"Auth database error: {exc}") from exc
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+@app.post("/api/auth/logout")
+def auth_logout(request: FastAPIRequest, response: Response):
+    token = request.cookies.get(SESSION_COOKIE_NAME)
+    client_ip = request.client.host if request.client else None
+    if token:
+        token_hash = _hash_session_token(token)
+        conn = None
+        try:
+            conn = connect()
+            with conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        DELETE FROM user_sessions
+                        WHERE token_hash = %s
+                        RETURNING user_id;
+                        """,
+                        (token_hash,),
+                    )
+                    deleted = cur.fetchone()
+                    username = None
+                    if deleted:
+                        cur.execute("SELECT username FROM users WHERE id = %s;", (deleted[0],))
+                        user_row = cur.fetchone()
+                        username = user_row[0] if user_row else None
+                    _log_auth_event(cur, username, "logout", client_ip, "Session closed")
+        except Exception:
+            logger.exception("Auth logout error")
+        finally:
+            if conn is not None:
+                conn.close()
+    response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+    return {"status": "logged_out"}
+
+
 @app.get("/api/health")
 def health():
     try:
@@ -614,8 +918,6 @@ def airflow_task_logs(
         _raise_airflow_unavailable(exc)
 
     try:
-        import json
-
         payload = json.loads(response_body)
     except ValueError:
         payload = {"content": response_body}
@@ -666,6 +968,8 @@ def _run_pipeline_step(job_id, step_name, script_name, partition):
             cwd=str(PIPELINE_PROJECT_DIR),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=PIPELINE_JOB_TIMEOUT_SECONDS,
             check=False,
         )
@@ -816,6 +1120,10 @@ def _start_pipeline_job(mode, request):
                     detail="Another pipeline operation is already running.",
                 )
         job_id = uuid.uuid4().hex
+        if len(_pipeline_jobs) >= 50:
+            for old_id in list(_pipeline_jobs):
+                if old_id != _active_pipeline_job_id and len(_pipeline_jobs) >= 50:
+                    del _pipeline_jobs[old_id]
         _pipeline_jobs[job_id] = {
             "job_id": job_id,
             "operation": mode,
