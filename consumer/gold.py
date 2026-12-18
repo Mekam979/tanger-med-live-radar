@@ -15,13 +15,14 @@ Partition : python consumer/gold.py --date YYYY-MM-DD --hour HH
 import sys
 
 if __package__:
+    from .db_config import connect
     from .partition import parse_partition_args
 else:
+    from db_config import connect
     from partition import parse_partition_args
 
 try:
     import psycopg2  # noqa: F401
-    from db_config import connect
 except ImportError:
     print("Module 'psycopg2' manquant. Lance : pip install psycopg2-binary")
     sys.exit(1)
@@ -70,20 +71,22 @@ def main(partition=None):
         print("Connexion PostgreSQL impossible. 'docker compose up -d' est-il lance ?")
         print("Erreur :", e)
         return
-    with conn:
-        with conn.cursor() as cur:
-            for name, sql in QUERIES:
-                cur.execute(sql)
-                cur.execute(f"SELECT count(*) FROM {name};")
-                print(f"{name} : {cur.fetchone()[0]} lignes")
-            print("=" * 60)
-            print("gold_zone_summary :")
-            cur.execute("SELECT zone_status, positions, distinct_vessels FROM gold_zone_summary;")
-            for zone, pos, vessels in cur.fetchall():
-                print(f"  - {zone} : {pos} positions, {vessels} bateaux")
-            cur.execute("SELECT count(*) FROM gold_latest_position;")
-            print(f"Bateaux sur le radar (derniere position) : {cur.fetchone()[0]}")
-    conn.close()
+    try:
+        with conn:
+            with conn.cursor() as cur:
+                for name, sql in QUERIES:
+                    cur.execute(sql)
+                    cur.execute(f"SELECT count(*) FROM {name};")
+                    print(f"{name} : {cur.fetchone()[0]} lignes")
+                print("=" * 60)
+                print("gold_zone_summary :")
+                cur.execute("SELECT zone_status, positions, distinct_vessels FROM gold_zone_summary;")
+                for zone, pos, vessels in cur.fetchall():
+                    print(f"  - {zone} : {pos} positions, {vessels} bateaux")
+                cur.execute("SELECT count(*) FROM gold_latest_position;")
+                print(f"Bateaux sur le radar (derniere position) : {cur.fetchone()[0]}")
+    finally:
+        conn.close()
 
 
 if __name__ == "__main__":

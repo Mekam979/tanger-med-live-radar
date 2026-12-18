@@ -38,7 +38,7 @@ import type {
   WeatherObservation,
   ZoneSummary,
 } from "./types";
-import { labels } from "./labels";
+import { labels, translations, type Locale } from "./labels";
 
 const REFRESH_INTERVAL_MS = 60_000;
 const THEME_STORAGE_KEY = "tanger-med-dashboard-theme";
@@ -50,6 +50,19 @@ const ZONE_COLORS: Record<string, string> = {
 };
 
 type Theme = "dark" | "light";
+type AuthUser = {
+  id: number;
+  username: string;
+  full_name: string | null;
+  role: string;
+};
+const LOCALE_STORAGE_KEY = "tanger-med-locale";
+
+function getInitialLocale(): Locale {
+  if (typeof window === "undefined") return "fr";
+  const saved = window.localStorage.getItem(LOCALE_STORAGE_KEY);
+  return saved === "en" || saved === "es" || saved === "fr" ? saved : "fr";
+}
 
 function getInitialTheme(): Theme {
   return window.localStorage.getItem(THEME_STORAGE_KEY) === "light" ? "light" : "dark";
@@ -80,6 +93,14 @@ function zoneColor(zone: string): string {
   return ZONE_COLORS[zone] ?? "#a9b5c5";
 }
 
+function weatherConditionClass(conditions: string | null | undefined) {
+  const normalized = conditions?.trim().toUpperCase() ?? "";
+  if (normalized.startsWith("DIFFICILE")) return "condition--difficiles";
+  if (normalized.startsWith("AGIT") || normalized.startsWith("MOYEN")) return "condition--agitees";
+  if (normalized.startsWith("CALM")) return "condition--calmes";
+  return "";
+}
+
 function WeatherCard({ weather }: { weather: WeatherObservation | null }) {
   if (!weather) {
     return (
@@ -108,7 +129,9 @@ function WeatherCard({ weather }: { weather: WeatherObservation | null }) {
         <span
           className={`weather-status__dot weather-status__dot--${weather.conditions?.toLowerCase() ?? "unknown"}`}
         />
-        <span>{weather.conditions ?? "Inconnu"}</span>
+        <span className={weatherConditionClass(weather.conditions)}>
+          {weather.conditions ?? "Inconnu"}
+        </span>
         <span className="weather-status__time">{formatTime(weather.observed_at)}</span>
       </div>
       <div className="weather-grid">
@@ -342,6 +365,134 @@ function QualityChart() {
   );
 }
 
+function VesselsDirectory({
+  vessels,
+  copy,
+}: {
+  vessels: Vessel[];
+  copy: (typeof translations)[Locale];
+}) {
+  const [query, setQuery] = useState("");
+  const [zoneFilter, setZoneFilter] = useState<string | null>(null);
+  const [sortBy, setSortBy] = useState<"recent" | "speed" | "distance">("recent");
+
+  const zoneCounts = useMemo(
+    () =>
+      vessels.reduce<Record<string, number>>((acc, vessel) => {
+        acc[vessel.zone_status] = (acc[vessel.zone_status] ?? 0) + 1;
+        return acc;
+      }, {}),
+    [vessels],
+  );
+
+  const filtered = useMemo(() => {
+    const q = query.trim();
+    const list = vessels.filter((vessel) => {
+      if (zoneFilter && vessel.zone_status !== zoneFilter) return false;
+      if (q && !String(vessel.mmsi).includes(q)) return false;
+      return true;
+    });
+    return [...list].sort((a, b) => {
+      if (sortBy === "speed") return (b.speed_kmh ?? -1) - (a.speed_kmh ?? -1);
+      if (sortBy === "distance") return (a.distance_port_km ?? 1e9) - (b.distance_port_km ?? 1e9);
+      return new Date(b.event_time ?? 0).getTime() - new Date(a.event_time ?? 0).getTime();
+    });
+  }, [query, sortBy, vessels, zoneFilter]);
+
+  return (
+    <article className="panel vessels-directory">
+      <div className="panel-heading">
+        <div>
+          <h2>{copy.dashboard.latestDetails}</h2>
+          <p className="panel-description">
+            {copy.table.showingPrefix} {filtered.length} / {vessels.length} {copy.dashboard.vesselsUnit}
+          </p>
+        </div>
+      </div>
+
+      <div className="vessels-toolbar">
+        <input
+          type="search"
+          className="vessels-search"
+          placeholder={copy.table.searchPlaceholder}
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+        />
+        <div className="radar-filters" role="group" aria-label={copy.table.zone}>
+          <button
+            type="button"
+            className={`radar-filter${zoneFilter === null ? " is-active" : ""}`}
+            onClick={() => setZoneFilter(null)}
+          >
+            {copy.table.allZones} <span>{vessels.length}</span>
+          </button>
+          {Object.entries(ZONE_COLORS).map(([zone, color]) => (
+            <button
+              type="button"
+              key={zone}
+              className={`radar-filter${zoneFilter === zone ? " is-active" : ""}`}
+              disabled={!zoneCounts[zone]}
+              onClick={() => setZoneFilter((current) => (current === zone ? null : zone))}
+            >
+              <i style={{ backgroundColor: color }} />
+              {zone.replaceAll("_", " ")}
+              <span>{zoneCounts[zone] ?? 0}</span>
+            </button>
+          ))}
+        </div>
+        <select
+          className="vessels-sort"
+          aria-label="Sort vessels"
+          value={sortBy}
+          onChange={(e) => setSortBy(e.target.value as "recent" | "speed" | "distance")}
+        >
+          <option value="recent">{copy.table.sortRecent}</option>
+          <option value="speed">{copy.table.sortSpeed}</option>
+          <option value="distance">{copy.table.sortDistance}</option>
+        </select>
+      </div>
+
+      {!filtered.length ? (
+        <p className="muted-copy">{copy.table.noMatch}</p>
+      ) : (
+        <div className="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>{copy.table.mmsi}</th>
+                <th>{copy.table.zone}</th>
+                <th>{copy.table.speed}</th>
+                <th>{copy.table.distance}</th>
+                <th>{copy.table.coordinates}</th>
+                <th>{copy.table.lastPosition}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {filtered.map((vessel) => (
+                <tr key={vessel.mmsi}>
+                  <td className="table-mmsi">{vessel.mmsi}</td>
+                  <td>
+                    <span className="zone-badge">
+                      <i style={{ backgroundColor: zoneColor(vessel.zone_status) }} />
+                      {vessel.zone_status.replaceAll("_", " ")}
+                    </span>
+                  </td>
+                  <td>{formatNumber(vessel.speed_kmh)} km/h</td>
+                  <td>{formatNumber(vessel.distance_port_km)} km</td>
+                  <td className="table-coords">
+                    {formatNumber(vessel.lat, 4)}, {formatNumber(vessel.lon, 4)}
+                  </td>
+                  <td>{formatTime(vessel.event_time)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </article>
+  );
+}
+
 function VesselTable({ vessels }: { vessels: Vessel[] }) {
   if (!vessels.length) {
     return <p className="muted-copy">{labels.dashboard.noVessels}</p>;
@@ -380,7 +531,13 @@ function VesselTable({ vessels }: { vessels: Vessel[] }) {
   );
 }
 
-function VesselMap({ vessels }: { vessels: Vessel[] }) {
+function VesselMap({
+  vessels,
+  interactive = false,
+}: {
+  vessels: Vessel[];
+  interactive?: boolean;
+}) {
   const center: [number, number] = [35.895, -5.502];
   const [selectedZone, setSelectedZone] = useState<string | null>(null);
   const zoneCounts = vessels.reduce<Record<string, number>>((counts, vessel) => {
@@ -390,6 +547,12 @@ function VesselMap({ vessels }: { vessels: Vessel[] }) {
   const visibleVessels = selectedZone
     ? vessels.filter((vessel) => vessel.zone_status === selectedZone)
     : vessels;
+
+  const openInteractiveMap = () => {
+    const url = new URL(window.location.href);
+    url.searchParams.set("view", "radar");
+    window.open(url.toString(), "_blank", "noopener,noreferrer");
+  };
 
   return (
     <div className="vessel-radar">
@@ -420,8 +583,18 @@ function VesselMap({ vessels }: { vessels: Vessel[] }) {
           {visibleVessels.length} navire{visibleVessels.length === 1 ? "" : "s"}
         </span>
       </div>
-      <div className="map-frame">
-        <MapContainer center={center} zoom={9} scrollWheelZoom>
+      <div className={`map-frame${interactive ? " map-frame--full" : " map-frame--locked"}`}>
+        <MapContainer
+          center={center}
+          zoom={interactive ? 10 : 9}
+          scrollWheelZoom={interactive}
+          dragging={interactive}
+          doubleClickZoom={interactive}
+          touchZoom={interactive}
+          boxZoom={interactive}
+          keyboard={interactive}
+          zoomControl={interactive}
+        >
           <TileLayer
             attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
             url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
@@ -452,6 +625,16 @@ function VesselMap({ vessels }: { vessels: Vessel[] }) {
             </CircleMarker>
           ))}
         </MapContainer>
+        {!interactive && (
+          <button
+            type="button"
+            className="map-launch-overlay"
+            onClick={openInteractiveMap}
+            aria-label="Ouvrir la carte radar interactive dans un nouvel onglet"
+          >
+            <span className="map-launch-badge">Ouvrir la carte interactive ↗</span>
+          </button>
+        )}
         <div className="map-legend">
           {Object.entries(ZONE_COLORS).map(([zone, color]) => (
             <span key={zone}>
@@ -964,14 +1147,14 @@ function PipelineStudio() {
     return () => controller.abort();
   }, [pollKey]);
 
-  useEffect(() => {
-    if (spec?.airflow_sync.status !== "pending" && spec?.airflow_sync.status !== "unknown") return;
-    const timer = window.setInterval(() => setPollKey((current) => current + 1), 5000);
-    return () => window.clearInterval(timer);
-  }, [spec?.airflow_sync.status]);
-
   const selectedStep = spec?.steps.find((step) => step.id === selectedId) ?? null;
   const dirty = JSON.stringify(spec?.steps) !== JSON.stringify(originalSpec?.steps);
+
+  useEffect(() => {
+    if (dirty || spec?.airflow_sync.status !== "pending") return;
+    const timer = window.setInterval(() => setPollKey((current) => current + 1), 5000);
+    return () => window.clearInterval(timer);
+  }, [dirty, spec?.airflow_sync.status]);
 
   const updateStep = (stepId: string, updater: (step: PipelineStep) => PipelineStep) => {
     setSpec((current) => current
@@ -1551,12 +1734,20 @@ function PipelineControls({
 
 export default function App() {
   const [theme, setTheme] = useState<Theme>(getInitialTheme);
+  const [locale, setLocale] = useState<Locale>(getInitialLocale);
+  const t = translations[locale];
+  const [authChecking, setAuthChecking] = useState(true);
+  const [authUser, setAuthUser] = useState<AuthUser | null>(null);
+  const [loginUsername, setLoginUsername] = useState("");
+  const [loginPassword, setLoginPassword] = useState("");
+  const [loginError, setLoginError] = useState<string | null>(null);
+  const [loginBusy, setLoginBusy] = useState(false);
   const [activePage, setActivePage] = useState<"dashboard" | "pipeline">("dashboard");
+  const [dashboardTab, setDashboardTab] = useState<"overview" | "vessels" | "analytics">("overview");
   const [pipelineJobId, setPipelineJobId] = useState<string | null>(null);
   const [data, setData] = useState<DashboardData | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
-  const [lastRefresh, setLastRefresh] = useState<Date | null>(null);
 
   const refresh = useCallback(async () => {
     try {
@@ -1568,7 +1759,6 @@ export default function App() {
       const dashboard = (await response.json()) as DashboardData;
       setData(dashboard);
       setError(null);
-      setLastRefresh(new Date());
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Impossible de charger les données.");
     } finally {
@@ -1577,10 +1767,65 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    let active = true;
+    fetch("/api/auth/me", { credentials: "same-origin" })
+      .then(async (response) => {
+        if (!active) return;
+        if (response.ok) {
+          const payload = (await response.json()) as { user: AuthUser };
+          setAuthUser(payload.user);
+        } else {
+          setAuthUser(null);
+        }
+      })
+      .catch(() => {
+        if (active) setAuthUser(null);
+      })
+      .finally(() => {
+        if (active) setAuthChecking(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!authUser) return;
     void refresh();
     const timer = window.setInterval(() => void refresh(), REFRESH_INTERVAL_MS);
     return () => window.clearInterval(timer);
-  }, [refresh]);
+  }, [authUser, refresh]);
+
+  const handleLogin = async (event: React.FormEvent) => {
+    event.preventDefault();
+    setLoginBusy(true);
+    setLoginError(null);
+    try {
+      const response = await fetch("/api/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify({ username: loginUsername, password: loginPassword }),
+      });
+      if (!response.ok) {
+        const body = await response.json().catch(() => null);
+        throw new Error(body?.detail ?? t.auth.invalidCredentials);
+      }
+      const payload = (await response.json()) as { user: AuthUser };
+      setAuthUser(payload.user);
+      setLoginPassword("");
+    } catch (reason) {
+      setLoginError(reason instanceof Error ? reason.message : t.auth.invalidCredentials);
+    } finally {
+      setLoginBusy(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" }).catch(() => null);
+    setAuthUser(null);
+    setData(null);
+  };
 
   const averageSpeed = useMemo(() => {
     const speeds = data?.vessels
@@ -1597,238 +1842,506 @@ export default function App() {
     window.localStorage.setItem(THEME_STORAGE_KEY, theme);
   }, [theme]);
 
-  return (
-    <div className="app-shell">
-      <aside className="sidebar">
-        <a className="brand" href="/" aria-label="Tanger Med Radar home">
-          <span className="brand__mark">TM</span>
-          <span>
-            <strong>TANGER MED</strong>
-            <small>LIVE MARITIME RADAR</small>
-          </span>
-        </a>
-        <nav className="sidebar-nav" aria-label="Main navigation">
-          <button
-            type="button"
-            className={`sidebar-nav__item${activePage === "dashboard" ? " is-active" : ""}`}
-            aria-current={activePage === "dashboard" ? "page" : undefined}
-            onClick={() => setActivePage("dashboard")}
-          >
-            <span aria-hidden="true">⌖</span>
-            {labels.navigation.dashboard}
-          </button>
-          <button
-            type="button"
-            className={`sidebar-nav__item${activePage === "pipeline" ? " is-active" : ""}`}
-            aria-current={activePage === "pipeline" ? "page" : undefined}
-            onClick={() => setActivePage("pipeline")}
-          >
-            <span aria-hidden="true">◇</span>
-            {labels.navigation.pipeline}
-          </button>
-        </nav>
-        <div className="sidebar-status"><i /> Local monitoring</div>
-      </aside>
+  useEffect(() => {
+    window.localStorage.setItem(LOCALE_STORAGE_KEY, locale);
+  }, [locale]);
 
-      <main className="app-main">
-        <header className="topbar">
-          <div className="topbar__context">
-            <strong>{activePage === "dashboard" ? labels.navigation.dashboard : "Contrôle du pipeline"}</strong>
+  const isRadarOnly = useMemo(
+    () => new URLSearchParams(window.location.search).get("view") === "radar",
+    [],
+  );
+
+  if (authChecking) {
+    return (
+      <div className="auth-shell">
+        <div className="loading-panel">…</div>
+      </div>
+    );
+  }
+
+  if (!authUser) {
+    return (
+      <div className="auth-shell">
+        <div className="auth-card">
+          <div className="auth-card__brand">
+            <img
+              className="brand-logo"
+              src="/tanger-med-logo.png"
+              alt="Tanger Med Port Authority"
+            />
           </div>
-          <div className="topbar__right">
+          <h1>{t.auth.title}</h1>
+          <p className="auth-card__subtitle">{t.auth.subtitle}</p>
+          {loginError && (
+            <div className="error-banner" role="alert">
+              <span>{loginError}</span>
+            </div>
+          )}
+          <form className="auth-form" onSubmit={(e) => void handleLogin(e)}>
+            <label className="auth-field">
+              <span>{t.auth.username}</span>
+              <input
+                type="text"
+                autoComplete="username"
+                required
+                value={loginUsername}
+                onChange={(e) => setLoginUsername(e.target.value)}
+              />
+            </label>
+            <label className="auth-field">
+              <span>{t.auth.password}</span>
+              <input
+                type="password"
+                autoComplete="current-password"
+                required
+                value={loginPassword}
+                onChange={(e) => setLoginPassword(e.target.value)}
+              />
+            </label>
+            <button type="submit" className="refresh-button auth-submit" disabled={loginBusy}>
+              {loginBusy ? t.auth.signingIn : t.auth.signIn}
+            </button>
+          </form>
+          <div className="auth-card__footer">
             <button
               className="theme-button"
               type="button"
               aria-label={`Switch to ${theme === "dark" ? "light" : "dark"} mode`}
-              title={`Switch to ${theme === "dark" ? "light" : "dark"} mode`}
               onClick={() => setTheme((current) => current === "dark" ? "light" : "dark")}
             >
-              <span aria-hidden="true">{theme === "dark" ? "☀" : "☾"}</span>
-              {theme === "dark" ? labels.theme.light : labels.theme.dark}
+              {theme === "dark" ? (
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <circle cx="12" cy="12" r="4" />
+                  <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+                </svg>
+              ) : (
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+                </svg>
+              )}
             </button>
-            {activePage === "dashboard" && (
-              <button className="refresh-button" onClick={() => void refresh()} disabled={loading}>
-                <span className={loading ? "refresh-icon refresh-icon--loading" : "refresh-icon"}>↻</span>
-                Actualiser
-              </button>
-            )}
+            <div className="locale-switcher" role="group" aria-label="Language">
+              {(["fr", "en", "es"] as const).map((lang) => (
+                <button
+                  key={lang}
+                  type="button"
+                  className={`locale-button${locale === lang ? " is-active" : ""}`}
+                  aria-pressed={locale === lang}
+                  onClick={() => setLocale(lang)}
+                >
+                  {lang.toUpperCase()}
+                </button>
+              ))}
+            </div>
           </div>
-        </header>
+        </div>
+      </div>
+    );
+  }
 
-        {activePage === "dashboard" ? (
-          <>
-            <section className="page-heading">
-              <div>
-                <h1>{labels.dashboard.title}</h1>
-                <p>{labels.dashboard.description}</p>
-              </div>
-              <div className="data-freshness">
-                <span className="data-freshness__dot" />
-                <span>Actualisé {lastRefresh ? lastRefresh.toLocaleTimeString("fr-FR") : "—"}</span>
-                <span className="data-freshness__separator">·</span>
-                <span>Actualisation 60 s</span>
-              </div>
-            </section>
-
-            {error && (
-              <div className="error-banner" role="alert">
-                <strong>Données du tableau de bord indisponibles</strong>
-                <span>{error}</span>
-              </div>
-            )}
-
-            {loading && !data ? (
-              <div className="loading-panel">Connecting to the radar data service…</div>
-            ) : (
-              <>
-                <section className="metrics-grid" aria-label="Vessel and weather summary">
-                  <article className="metric-card">
-                    <span className="metric-card__label">{labels.dashboard.vessels}</span>
-                    <strong>{data?.vessels.length.toLocaleString() ?? "—"}</strong>
-                    <span className="metric-card__note">Dernière position connue par navire</span>
-                    <span className="metric-card__icon metric-card__icon--blue">⌖</span>
-                  </article>
-                  <article className="metric-card">
-                    <span className="metric-card__label">{labels.dashboard.averageSpeed}</span>
-                    <strong>{formatNumber(averageSpeed)} <small>km/h</small></strong>
-                    <span className="metric-card__note">Pour les navires actuellement suivis</span>
-                    <span className="metric-card__icon metric-card__icon--green">↗</span>
-                  </article>
-                  <article className="metric-card">
-                    <span className="metric-card__label">{labels.dashboard.lastUpdate}</span>
-                    <strong className="metric-card__time">{formatTime(latestPosition)}</strong>
-                    <span className="metric-card__note">Horodatage de la dernière position</span>
-                    <span className="metric-card__icon metric-card__icon--amber">◷</span>
-                  </article>
-                  <article className="metric-card">
-                    <span className="metric-card__label">{labels.dashboard.weather}</span>
-                    <strong className="metric-card__condition">
-                      {data?.weather?.conditions ?? "Aucune donnée"}
-                    </strong>
-                    <span className="metric-card__note">
-                      {data?.weather ? `Observé ${formatTime(data.weather.observed_at)}` : "Flux météo"}
-                    </span>
-                    <span className="metric-card__icon metric-card__icon--violet">≈</span>
-                  </article>
-                </section>
-
-                <section className="dashboard-charts-grid" aria-label="Graphiques du tableau de bord">
-                  <article className="panel dashboard-chart-panel">
-                    <div className="panel-heading">
-                      <div><h2>Vitesse des navires</h2></div>
-                    </div>
-                    <SpeedHistogram vessels={data?.vessels ?? []} />
-                  </article>
-                  <article className="panel dashboard-chart-panel">
-                    <div className="panel-heading">
-                      <div><h2>Météo et trafic</h2></div>
-                    </div>
-                    <WeatherTrafficChart
-                      weatherHistory={data?.weather_history ?? []}
-                      traffic={data?.traffic ?? []}
-                    />
-                  </article>
-                  <article className="panel dashboard-chart-panel dashboard-chart-panel--quality">
-                    <div className="panel-heading">
-                      <div><h2>Qualité du pipeline</h2></div>
-                    </div>
-                    <QualityChart />
-                  </article>
-                </section>
-
-                <section className="main-grid">
-                  <article className="panel map-panel">
-                    <div className="panel-heading">
-                      <div>
-                        <div className="eyebrow">LIVE POSITIONS</div>
-                        <h2>{labels.dashboard.radar}</h2>
-                      </div>
-                      <span className="panel-count">{data?.vessels.length ?? 0} navires</span>
-                    </div>
-                    {data?.vessels.length ? (
-                      <VesselMap vessels={data.vessels} />
-                    ) : (
-                      <div className="empty-state map-empty">
-                        <span className="empty-state__icon">⌖</span>
-                        <p>{labels.dashboard.noVessels}</p>
-                        <span>Lancez le pipeline AIS pour alimenter le radar.</span>
-                      </div>
-                    )}
-                  </article>
-
-                  <article className="panel zones-panel">
-                    <div className="panel-heading">
-                      <div>
-                        <div className="eyebrow">OPERATIONAL DISTRIBUTION</div>
-                        <h2>{labels.dashboard.zones}</h2>
-                      </div>
-                    </div>
-                    <ZonePanel zones={data?.zones ?? []} />
-                    <div className="panel-divider" />
-                    <div className="panel-heading panel-heading--compact">
-                      <div>
-                        <div className="eyebrow">LATEST OBSERVATION</div>
-                        <h2>{labels.dashboard.weatherTitle}</h2>
-                      </div>
-                    </div>
-                    <WeatherCard weather={data?.weather ?? null} />
-                  </article>
-                </section>
-
-                <section className="lower-grid">
-                  <article className="panel traffic-panel">
-                    <div className="panel-heading">
-                      <div>
-                        <div className="eyebrow">HISTORICAL ACTIVITY</div>
-                        <h2>{labels.dashboard.traffic}</h2>
-                      </div>
-                      <span className="panel-count">{data?.traffic.length ?? 0} hours</span>
-                    </div>
-                    <TrafficChart traffic={data?.traffic ?? []} />
-                  </article>
-                  <article className="panel vessel-table-panel">
-                    <div className="panel-heading">
-                      <div>
-                        <div className="eyebrow">FLEET SNAPSHOT</div>
-                        <h2>{labels.dashboard.latestDetails}</h2>
-                      </div>
-                      <span className="panel-count">Top 10</span>
-                    </div>
-                    <VesselTable vessels={data?.vessels ?? []} />
-                  </article>
-                </section>
-              </>
-            )}
-          </>
-        ) : (
-          <>
-            <section className="page-heading">
-              <div>
-                <div className="eyebrow">ORCHESTRATION · APACHE AIRFLOW</div>
-                <h1>Contrôle du pipeline</h1>
-                <p>Configurer les étapes, lancer une partition ou consulter Airflow.</p>
-              </div>
-            </section>
-            <PipelineStudio />
-            <PipelineControls
-              jobId={pipelineJobId}
-              onJobIdChange={setPipelineJobId}
+  if (isRadarOnly) {
+    return (
+      <div className="radar-standalone">
+        <header className="radar-standalone__header">
+          <div className="radar-standalone__title">
+            <img
+              className="brand-logo"
+              src="/tanger-med-logo.png"
+              alt="Tanger Med Port Authority"
             />
-            <section className="pipeline-monitoring-grid" aria-label="Pipeline monitoring">
-              <PipelineMetricsPanel />
-              <PipelineResultPanels />
-            </section>
-            <section className="pipeline-monitoring-grid pipeline-monitoring-grid--logs" aria-label="Logs Airflow">
-              <AirflowLogsPanel />
-            </section>
-          </>
-        )}
+            <div>
+              <strong>RADAR INTERACTIF</strong>
+              <small>{data?.vessels.length ?? 0} navires · {latestPosition ? formatTime(latestPosition) : "—"}</small>
+            </div>
+          </div>
+          <button
+            type="button"
+            className="refresh-button"
+            onClick={() => void refresh()}
+            disabled={loading}
+          >
+            {loading ? "Actualisation..." : "Actualiser"}
+          </button>
+        </header>
+        <VesselMap vessels={data?.vessels ?? []} interactive />
+      </div>
+    );
+  }
 
-        <footer className="footer">
-          <span>Tanger Med Live Radar</span>
-          <span>Data: AIS · Open-Meteo · PostgreSQL</span>
-          <span>{data ? `API snapshot ${formatTime(data.updated_at)}` : "Waiting for data"}</span>
-        </footer>
+  return (
+    <div className="app-shell">
+      <aside className="sidebar">
+        <div className="sidebar__header">
+          <a className="brand" href="/" aria-label="Tanger Med Radar home">
+            <img
+              className="brand-logo brand-logo--sidebar"
+              src="/tanger-med-logo.png"
+              alt="Tanger Med Port Authority"
+            />
+          </a>
+        </div>
+        <div className="sidebar__content">
+          <div className="sidebar-group">
+            <span className="sidebar-group__label">{t.sidebarGroup}</span>
+            <nav className="sidebar-nav" aria-label="Main navigation">
+              <button
+                type="button"
+                className={`sidebar-nav__item${activePage === "dashboard" && dashboardTab !== "vessels" ? " is-active" : ""}`}
+                aria-current={activePage === "dashboard" && dashboardTab !== "vessels" ? "page" : undefined}
+                onClick={() => {
+                  setActivePage("dashboard");
+                  if (dashboardTab === "vessels") setDashboardTab("overview");
+                }}
+              >
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <rect width="7" height="9" x="3" y="3" rx="1" />
+                  <rect width="7" height="5" x="14" y="3" rx="1" />
+                  <rect width="7" height="9" x="14" y="12" rx="1" />
+                  <rect width="7" height="5" x="3" y="16" rx="1" />
+                </svg>
+                {t.navigation.dashboard}
+              </button>
+              <button
+                type="button"
+                className={`sidebar-nav__item${activePage === "dashboard" && dashboardTab === "vessels" ? " is-active" : ""}`}
+                aria-current={activePage === "dashboard" && dashboardTab === "vessels" ? "page" : undefined}
+                onClick={() => {
+                  setActivePage("dashboard");
+                  setDashboardTab("vessels");
+                }}
+              >
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M2 21c.6.5 1.2 1 2.5 1 2.5 0 2.5-2 5-2 1.3 0 1.9.5 2.5 1 .6.5 1.2 1 2.5 1 2.5 0 2.5-2 5-2 1.3 0 1.9.5 2.5 1" />
+                  <path d="M19.38 20A11.6 11.6 0 0 0 21 14l-9-4-9 4c0 2.9.94 5.34 2.81 7.76" />
+                  <path d="M19 13V7a2 2 0 0 0-2-2H7a2 2 0 0 0-2 2v6" />
+                </svg>
+                {t.navigation.vessels}
+              </button>
+              <button
+                type="button"
+                className={`sidebar-nav__item${activePage === "pipeline" ? " is-active" : ""}`}
+                aria-current={activePage === "pipeline" ? "page" : undefined}
+                onClick={() => setActivePage("pipeline")}
+              >
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <rect width="8" height="8" x="3" y="3" rx="2" />
+                  <path d="M7 11v4a2 2 0 0 0 2 2h4" />
+                  <rect width="8" height="8" x="13" y="13" rx="2" />
+                </svg>
+                {t.navigation.pipeline}
+              </button>
+            </nav>
+          </div>
+        </div>
+        <div className="sidebar__footer">
+          <div className="sidebar-user">
+            <div>
+              <strong>{authUser.full_name || authUser.username}</strong>
+              <small>{authUser.role}</small>
+            </div>
+            <button
+              type="button"
+              className="logout-button"
+              title={t.auth.signOut}
+              aria-label={t.auth.signOut}
+              onClick={() => void handleLogout()}
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
+                <polyline points="16 17 21 12 16 7" />
+                <line x1="21" x2="9" y1="12" y2="12" />
+              </svg>
+            </button>
+          </div>
+          <div className="sidebar-controls">
+            <button
+              className="theme-button"
+              type="button"
+              aria-label={`Switch to ${theme === "dark" ? "light" : "dark"} mode`}
+              title={theme === "dark" ? t.theme.light : t.theme.dark}
+              onClick={() => setTheme((current) => current === "dark" ? "light" : "dark")}
+            >
+              {theme === "dark" ? (
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <circle cx="12" cy="12" r="4" />
+                  <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+                </svg>
+              ) : (
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+                </svg>
+              )}
+            </button>
+            <div className="locale-switcher" role="group" aria-label="Language">
+              {(["fr", "en", "es"] as const).map((lang) => (
+                <button
+                  key={lang}
+                  type="button"
+                  className={`locale-button${locale === lang ? " is-active" : ""}`}
+                  aria-pressed={locale === lang}
+                  onClick={() => setLocale(lang)}
+                >
+                  {lang.toUpperCase()}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      </aside>
+
+      <main className="app-main">
+        {activePage === "dashboard" && (
+          <section className="port-hero">
+            <img
+              className="port-hero__image"
+              src="/tanger-med-header.jpg"
+              alt="Tanger Med Port"
+            />
+            <div className="port-hero__scrim" />
+            <div className="port-hero__content">
+              <div>
+                <div className="port-hero__badge">
+                  <span className="data-freshness__dot" />
+                  <span>Tanger Med · {data?.vessels.length ?? 0} {t.dashboard.vesselsUnit}</span>
+                </div>
+                <h1>{t.dashboard.title}</h1>
+                <p>{t.dashboard.description}</p>
+              </div>
+              <div className="page-heading__actions">
+                <button className="refresh-button port-hero__refresh" onClick={() => void refresh()} disabled={loading}>
+                  <span className={loading ? "refresh-icon refresh-icon--loading" : "refresh-icon"}>↻</span>
+                  {t.actions.refresh}
+                </button>
+              </div>
+            </div>
+          </section>
+        )}
+        <div className="app-content">
+          {activePage === "dashboard" ? (
+            <>
+              <div className="shadcn-tabs" role="tablist" aria-label="Dashboard views">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={dashboardTab === "overview"}
+                  className={`shadcn-tab${dashboardTab === "overview" ? " is-active" : ""}`}
+                  onClick={() => setDashboardTab("overview")}
+                >
+                  {t.tabs.overview}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={dashboardTab === "vessels"}
+                  className={`shadcn-tab${dashboardTab === "vessels" ? " is-active" : ""}`}
+                  onClick={() => setDashboardTab("vessels")}
+                >
+                  {t.tabs.vessels}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={dashboardTab === "analytics"}
+                  className={`shadcn-tab${dashboardTab === "analytics" ? " is-active" : ""}`}
+                  onClick={() => setDashboardTab("analytics")}
+                >
+                  {t.tabs.analytics}
+                </button>
+              </div>
+
+              {error && (
+                <div className="error-banner" role="alert">
+                  <strong>Données du tableau de bord indisponibles</strong>
+                  <span>{error}</span>
+                </div>
+              )}
+
+              {loading && !data ? (
+                <div className="loading-panel">Connecting to the radar data service…</div>
+              ) : dashboardTab === "overview" ? (
+                <div className="tab-content-stack">
+                  <section className="metrics-grid" aria-label="Vessel and weather summary">
+                    <article className="metric-card">
+                      <div className="metric-card__header">
+                        <span className="metric-card__label">{t.dashboard.vessels}</span>
+                        <svg className="metric-card__svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                          <path d="M2 21c.6.5 1.2 1 2.5 1 2.5 0 2.5-2 5-2 1.3 0 1.9.5 2.5 1 .6.5 1.2 1 2.5 1 2.5 0 2.5-2 5-2 1.3 0 1.9.5 2.5 1" />
+                          <path d="M19.38 20A11.6 11.6 0 0 0 21 14l-9-4-9 4c0 2.9.94 5.34 2.81 7.76" />
+                          <path d="M19 13V7a2 2 0 0 0-2-2H7a2 2 0 0 0-2 2v6" />
+                          <path d="M12 10v4" />
+                          <path d="M12 2v3" />
+                        </svg>
+                      </div>
+                      <strong>{data?.vessels.length.toLocaleString() ?? "—"}</strong>
+                      <span className="metric-card__note">{t.dashboard.vesselsNote}</span>
+                    </article>
+                    <article className="metric-card">
+                      <div className="metric-card__header">
+                        <span className="metric-card__label">{t.dashboard.averageSpeed}</span>
+                        <svg className="metric-card__svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                          <path d="M22 12h-4l-3 9L9 3l-3 9H2" />
+                        </svg>
+                      </div>
+                      <strong>{formatNumber(averageSpeed)} <small>km/h</small></strong>
+                      <span className="metric-card__note">{t.dashboard.averageSpeedNote}</span>
+                    </article>
+                    <article className="metric-card">
+                      <div className="metric-card__header">
+                        <span className="metric-card__label">{t.dashboard.lastUpdate}</span>
+                        <svg className="metric-card__svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                          <circle cx="12" cy="12" r="10" />
+                          <polyline points="12 6 12 12 16 14" />
+                        </svg>
+                      </div>
+                      <strong className="metric-card__time">{formatTime(latestPosition)}</strong>
+                      <span className="metric-card__note">{t.dashboard.lastUpdateNote}</span>
+                    </article>
+                    <article className="metric-card">
+                      <div className="metric-card__header">
+                        <span className="metric-card__label">{t.dashboard.weather}</span>
+                        <svg className="metric-card__svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                          <path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z" />
+                        </svg>
+                      </div>
+                      <strong className={`metric-card__condition ${weatherConditionClass(data?.weather?.conditions)}`}>
+                        {data?.weather?.conditions ?? t.dashboard.noData}
+                      </strong>
+                      <span className="metric-card__note">
+                        {data?.weather ? `${t.dashboard.observedPrefix} ${formatTime(data.weather.observed_at)}` : t.dashboard.weatherFlux}
+                      </span>
+                    </article>
+                  </section>
+
+                  <section className="main-grid">
+                    <article className="panel map-panel">
+                      <div className="panel-heading">
+                        <div>
+                          <h2>{t.dashboard.radar}</h2>
+                          <p className="panel-description">{t.dashboard.radarDesc}</p>
+                        </div>
+                        <span className="panel-count">{data?.vessels.length ?? 0} {t.dashboard.vesselsUnit}</span>
+                      </div>
+                      {data?.vessels.length ? (
+                        <VesselMap vessels={data.vessels} />
+                      ) : (
+                        <div className="empty-state map-empty">
+                          <span className="empty-state__icon">⌖</span>
+                          <p>{t.dashboard.noVessels}</p>
+                        </div>
+                      )}
+                    </article>
+
+                    <article className="panel zones-panel">
+                      <div className="panel-heading">
+                        <div>
+                          <h2>{t.dashboard.zones}</h2>
+                          <p className="panel-description">{t.dashboard.zonesDesc}</p>
+                        </div>
+                      </div>
+                      <ZonePanel zones={data?.zones ?? []} />
+                      <div className="panel-divider" />
+                      <div className="panel-heading panel-heading--compact">
+                        <div>
+                          <h2>{t.dashboard.weatherTitle}</h2>
+                        </div>
+                      </div>
+                      <WeatherCard weather={data?.weather ?? null} />
+                    </article>
+                  </section>
+
+                  <section className="lower-grid">
+                    <article className="panel traffic-panel">
+                      <div className="panel-heading">
+                        <div>
+                          <h2>{t.dashboard.traffic}</h2>
+                          <p className="panel-description">{t.dashboard.trafficDesc}</p>
+                        </div>
+                        <span className="panel-count">{data?.traffic.length ?? 0} h</span>
+                      </div>
+                      <TrafficChart traffic={data?.traffic ?? []} />
+                    </article>
+                    <article className="panel vessel-table-panel">
+                      <div className="panel-heading">
+                        <div>
+                          <h2>{t.dashboard.latestDetails}</h2>
+                          <p className="panel-description">{t.dashboard.latestDetailsDesc}</p>
+                        </div>
+                        <span className="panel-count">Top 10</span>
+                      </div>
+                      <VesselTable vessels={data?.vessels ?? []} />
+                    </article>
+                  </section>
+                </div>
+              ) : dashboardTab === "vessels" ? (
+                <div className="tab-content-stack">
+                  <VesselsDirectory vessels={data?.vessels ?? []} copy={t} />
+                </div>
+              ) : (
+                <div className="tab-content-stack">
+                  <section className="dashboard-charts-grid" aria-label="Dashboard analytics">
+                    <article className="panel dashboard-chart-panel">
+                      <div className="panel-heading">
+                        <div>
+                          <h2>{t.dashboard.speedChart}</h2>
+                          <p className="panel-description">{t.dashboard.speedChartDesc}</p>
+                        </div>
+                      </div>
+                      <SpeedHistogram vessels={data?.vessels ?? []} />
+                    </article>
+                    <article className="panel dashboard-chart-panel">
+                      <div className="panel-heading">
+                        <div>
+                          <h2>{t.dashboard.weatherTrafficChart}</h2>
+                          <p className="panel-description">{t.dashboard.weatherTrafficChartDesc}</p>
+                        </div>
+                      </div>
+                      <WeatherTrafficChart
+                        weatherHistory={data?.weather_history ?? []}
+                        traffic={data?.traffic ?? []}
+                      />
+                    </article>
+                    <article className="panel dashboard-chart-panel dashboard-chart-panel--quality">
+                      <div className="panel-heading">
+                        <div>
+                          <h2>{t.dashboard.qualityChart}</h2>
+                          <p className="panel-description">{t.dashboard.qualityChartDesc}</p>
+                        </div>
+                      </div>
+                      <QualityChart />
+                    </article>
+                  </section>
+                </div>
+              )}
+            </>
+          ) : (
+            <>
+              <section className="page-heading">
+                <div>
+                  <h1>{t.pipeline.title}</h1>
+                  <p>{t.pipeline.description}</p>
+                </div>
+              </section>
+              <PipelineStudio />
+              <PipelineControls
+                jobId={pipelineJobId}
+                onJobIdChange={setPipelineJobId}
+              />
+              <section className="pipeline-monitoring-grid" aria-label="Pipeline monitoring">
+                <PipelineMetricsPanel />
+                <PipelineResultPanels />
+              </section>
+              <section className="pipeline-monitoring-grid pipeline-monitoring-grid--logs" aria-label="Logs Airflow">
+                <AirflowLogsPanel />
+              </section>
+            </>
+          )}
+
+          <footer className="footer">
+            <span>Tanger Med Live Radar</span>
+            <span>Data: AIS · Open-Meteo · PostgreSQL</span>
+            <span>{data ? `API snapshot ${formatTime(data.updated_at)}` : "Waiting for data"}</span>
+          </footer>
+        </div>
       </main>
     </div>
   );
