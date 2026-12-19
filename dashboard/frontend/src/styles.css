@@ -2379,12 +2379,16 @@ body {
 }
 
 .sidebar__header {
-  padding: 4px 4px 6px;
+  display: flex;
+  justify-content: center;
+  padding: 6px 4px 10px;
 }
 
 .brand {
   display: flex;
   align-items: center;
+  justify-content: center;
+  width: 100%;
   gap: 10px;
   padding: 6px 8px;
   border-radius: var(--radius);
@@ -3144,18 +3148,225 @@ body {
 
 .brand-logo {
   display: block;
-  height: 36px;
+  height: 38px;
   width: auto;
   max-width: 100%;
   object-fit: contain;
 }
 
 .brand-logo--sidebar {
-  height: 34px;
+  height: 40px;
 }
 
-:root:not([data-theme="light"]) .brand-logo {
-  padding: 5px 10px;
+/* === Split-screen Auth (Login + Register) === */
+.auth-split {
+  display: grid;
+  grid-template-columns: minmax(380px, 520px) minmax(0, 1fr);
+  min-height: 100vh;
+  background: var(--page-bg);
+}
+
+.auth-split__left {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 28px 40px;
+  background: var(--page-bg);
+  border-right: 1px solid var(--border);
+}
+
+.auth-split__topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.auth-split__logo {
+  height: 36px;
+}
+
+.auth-split__controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.auth-card--split {
+  width: min(380px, 100%);
+  margin: auto;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.auth-card--split h1 {
+  font-size: 26px;
+  font-weight: 700;
+  letter-spacing: -0.025em;
+}
+
+.auth-card--split .auth-card__subtitle {
+  margin: 8px 0 24px;
+  font-size: 14px;
+}
+
+.auth-switch {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  margin-top: 20px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.auth-switch__link {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+
+.auth-split__footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.auth-split__right {
+  position: relative;
+  display: flex;
+  align-items: flex-end;
+  overflow: hidden;
+  background: #060c18;
+}
+
+.auth-split__image {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center;
+}
+
+.auth-split__scrim {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    to top,
+    rgba(6, 12, 24, 0.92) 0%,
+    rgba(6, 12, 24, 0.42) 48%,
+    rgba(6, 12, 24, 0.18) 100%
+  );
+}
+
+.auth-split__copy {
+  position: relative;
+  z-index: 1;
+  max-width: 560px;
+  padding: 48px;
+  color: #f8fafc;
+}
+
+.auth-split__eyebrow {
+  display: inline-block;
+  margin-bottom: 10px;
+  color: #38bdf8;
+  font-family: var(--mono);
+  font-size: 11px;
+  letter-spacing: 0.08em;
+}
+
+.auth-split__copy h2 {
+  margin: 0;
+  font-size: 32px;
+  font-weight: 700;
+  line-height: 1.15;
+  letter-spacing: -0.025em;
+}
+
+.auth-split__copy p {
+  margin: 12px 0 0;
+  color: rgba(226, 232, 240, 0.85);
+  font-size: 15px;
+  line-height: 1.55;
+}
+
+@media (max-width: 960px) {
+  .auth-split {
+    grid-template-columns: 1fr;
+  }
+  .auth-split__left {
+    border-right: 0;
+    padding: 24px;
+  }
+  .auth-split__right {
+    display: none;
+  }
+}
+
+/* === Account & Security Center === */
+.account-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.success-banner {
+  margin-bottom: 14px;
+  padding: 10px 14px;
+  border: 1px solid rgba(16, 185, 129, 0.35);
   border-radius: 8px;
-  background: rgba(255, 255, 255, 0.96);
+  background: rgba(16, 185, 129, 0.1);
+  color: #10b981;
+  font-size: 13px;
+}
+
+.session-current-badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(16, 185, 129, 0.15);
+  color: #10b981;
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.auth-forgot-row {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: -6px;
+}
+
+.auth-form--spaced {
+  margin-top: 16px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border);
+}
+
+.dev-token-note {
+  margin: 12px 0 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px dashed var(--border);
+  background: var(--surface);
+  color: var(--muted-light);
+  font-size: 12px;
+  word-break: break-all;
+}
+
+@media (max-width: 900px) {
+  .account-grid {
+    grid-template-columns: 1fr;
+  }
 }

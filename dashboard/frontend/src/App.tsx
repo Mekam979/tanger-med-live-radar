@@ -16,9 +16,12 @@ import {
   Pie,
   PieChart,
   ResponsiveContainer,
+  Scatter,
+  ScatterChart,
   Tooltip,
   XAxis,
   YAxis,
+  ZAxis,
 } from "recharts";
 import type {
   DashboardData,
@@ -54,7 +57,29 @@ type AuthUser = {
   id: number;
   username: string;
   full_name: string | null;
+  email?: string | null;
   role: string;
+  is_active?: boolean;
+  created_at?: string | null;
+  last_login_at?: string | null;
+};
+
+type AuthSessionItem = {
+  session_id: string;
+  created_at: string | null;
+  expires_at: string | null;
+  last_seen_at: string | null;
+  user_agent: string;
+  is_current: boolean;
+};
+
+type AuthAuditItem = {
+  id: number;
+  event_time: string | null;
+  username: string | null;
+  event_type: string;
+  client_ip: string | null;
+  detail: string | null;
 };
 const LOCALE_STORAGE_KEY = "tanger-med-locale";
 
@@ -101,26 +126,41 @@ function weatherConditionClass(conditions: string | null | undefined) {
   return "";
 }
 
-function WeatherCard({ weather }: { weather: WeatherObservation | null }) {
+function formatCompass(deg: number | null | undefined): string {
+  if (deg == null || !Number.isFinite(deg)) return "—";
+  const dirs = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
+  const idx = Math.round(((deg % 360) + 360) % 360 / 45) % 8;
+  return `${Math.round(deg)}° ${dirs[idx]}`;
+}
+
+function WeatherCard({
+  weather,
+  copy = translations.fr,
+}: {
+  weather: WeatherObservation | null;
+  copy?: (typeof translations)[Locale];
+}) {
   if (!weather) {
     return (
       <div className="empty-state">
         <span className="empty-state__icon">◌</span>
-        <p>{labels.dashboard.noWeather}</p>
-        <span>{labels.dashboard.weatherHint}</span>
+        <p>{copy.dashboard.noWeather}</p>
+        <span>{copy.dashboard.weatherHint}</span>
       </div>
     );
   }
 
   const metrics = [
-    { label: labels.weather.temperature, value: formatNumber(weather.temperature_c), unit: "°C" },
+    { label: copy.weather.temperature, value: formatNumber(weather.temperature_c), unit: "°C" },
     {
-      label: labels.weather.wind,
+      label: copy.weather.wind,
       value: `${formatNumber(weather.wind_speed_kmh)} / ${formatNumber(weather.wind_gusts_kmh)}`,
       unit: "km/h",
     },
-    { label: labels.weather.waveHeight, value: formatNumber(weather.wave_height_m), unit: "m" },
-    { label: labels.weather.wavePeriod, value: formatNumber(weather.wave_period_s), unit: "s" },
+    { label: copy.weather.windDir, value: formatCompass(weather.wind_dir_deg), unit: "" },
+    { label: copy.weather.waveHeight, value: formatNumber(weather.wave_height_m), unit: "m" },
+    { label: copy.weather.waveDir, value: formatCompass(weather.wave_dir_deg), unit: "" },
+    { label: copy.weather.wavePeriod, value: formatNumber(weather.wave_period_s), unit: "s" },
   ];
 
   return (
@@ -294,6 +334,255 @@ function WeatherTrafficChart({
         </ComposedChart>
       </ResponsiveContainer>
     </div>
+  );
+}
+
+function DistanceHistogram({ vessels }: { vessels: Vessel[] }) {
+  const buckets = [
+    { name: "0–5", min: 0, max: 5, count: 0 },
+    { name: "5–15", min: 5, max: 15, count: 0 },
+    { name: "15–30", min: 15, max: 30, count: 0 },
+    { name: "30–50", min: 30, max: 50, count: 0 },
+    { name: "50+", min: 50, max: Infinity, count: 0 },
+  ];
+  for (const vessel of vessels) {
+    if (vessel.distance_port_km == null || !Number.isFinite(vessel.distance_port_km)) continue;
+    const bucket = buckets.find(
+      (candidate) =>
+        vessel.distance_port_km! >= candidate.min &&
+        vessel.distance_port_km! < candidate.max,
+    );
+    if (bucket) bucket.count += 1;
+  }
+  if (!vessels.length) {
+    return <p className="muted-copy">—</p>;
+  }
+  return (
+    <div className="recharts-chart">
+      <ResponsiveContainer width="100%" height="100%">
+        <ComposedChart data={buckets} margin={{ top: 10, right: 8, left: -12, bottom: 0 }}>
+          <CartesianGrid strokeDasharray="3 3" opacity={0.18} />
+          <XAxis dataKey="name" tick={{ fontSize: 12 }} label={{ value: "km", position: "insideBottom", offset: -4 }} />
+          <YAxis allowDecimals={false} tick={{ fontSize: 12 }} />
+          <Tooltip formatter={(value) => [`${Number(value ?? 0)}`, "Navires"]} />
+          <Bar dataKey="count" name="Navires" fill="#45d6d0" radius={[5, 5, 0, 0]} />
+        </ComposedChart>
+      </ResponsiveContainer>
+    </div>
+  );
+}
+
+function SpeedDistanceScatter({ vessels }: { vessels: Vessel[] }) {
+  const valid = vessels.filter(
+    (v) =>
+      v.distance_port_km != null &&
+      Number.isFinite(v.distance_port_km) &&
+      v.speed_kmh != null &&
+      Number.isFinite(v.speed_kmh),
+  );
+  if (!valid.length) {
+    return <p className="muted-copy">—</p>;
+  }
+  const byZone = Object.entries(ZONE_COLORS).map(([zone, color]) => ({
+    zone,
+    color,
+    points: valid
+      .filter((v) => v.zone_status === zone)
+      .map((v) => ({
+        x: Number(v.distance_port_km!.toFixed(2)),
+        y: Number(v.speed_kmh!.toFixed(2)),
+        mmsi: v.mmsi,
+      })),
+  })).filter((g) => g.points.length > 0);
+
+  return (
+    <div className="recharts-chart">
+      <ResponsiveContainer width="100%" height="100%">
+        <ScatterChart margin={{ top: 10, right: 12, left: -12, bottom: 0 }}>
+          <CartesianGrid strokeDasharray="3 3" opacity={0.18} />
+          <XAxis type="number" dataKey="x" name="Distance" unit=" km" tick={{ fontSize: 12 }} />
+          <YAxis type="number" dataKey="y" name="Vitesse" unit=" km/h" tick={{ fontSize: 12 }} />
+          <ZAxis range={[44, 44]} />
+          <Tooltip
+            cursor={{ strokeDasharray: "3 3" }}
+            formatter={(value, name) => [`${value}`, name]}
+          />
+          <Legend />
+          {byZone.map((group) => (
+            <Scatter
+              key={group.zone}
+              name={group.zone.replaceAll("_", " ")}
+              data={group.points}
+              fill={group.color}
+              fillOpacity={0.85}
+            />
+          ))}
+        </ScatterChart>
+      </ResponsiveContainer>
+    </div>
+  );
+}
+
+function ZoneSpeedChart({ vessels }: { vessels: Vessel[] }) {
+  const stats = Object.entries(ZONE_COLORS).map(([zone, color]) => {
+    const speeds = vessels
+      .filter((v) => v.zone_status === zone && v.speed_kmh != null && Number.isFinite(v.speed_kmh))
+      .map((v) => v.speed_kmh!);
+    const avg = speeds.length ? speeds.reduce((s, x) => s + x, 0) / speeds.length : 0;
+    return {
+      zone: zone.replaceAll("_", " "),
+      avg: Number(avg.toFixed(1)),
+      count: speeds.length,
+      color,
+    };
+  }).filter((row) => row.count > 0);
+
+  if (!stats.length) {
+    return <p className="muted-copy">—</p>;
+  }
+  return (
+    <div className="recharts-chart">
+      <ResponsiveContainer width="100%" height="100%">
+        <ComposedChart data={stats} margin={{ top: 10, right: 8, left: -12, bottom: 0 }}>
+          <CartesianGrid strokeDasharray="3 3" opacity={0.18} />
+          <XAxis dataKey="zone" tick={{ fontSize: 11 }} />
+          <YAxis tick={{ fontSize: 12 }} unit=" km/h" />
+          <Tooltip formatter={(value) => [`${value} km/h`, "Moyenne"]} />
+          <Bar dataKey="avg" name="Vitesse moyenne (km/h)" radius={[5, 5, 0, 0]}>
+            {stats.map((entry) => (
+              <Cell key={entry.zone} fill={entry.color} />
+            ))}
+          </Bar>
+        </ComposedChart>
+      </ResponsiveContainer>
+    </div>
+  );
+}
+
+function WavesChart({ weatherHistory }: { weatherHistory: WeatherObservation[] }) {
+  const chartData = weatherHistory.map((weather) => ({
+    heure: new Date(weather.observed_at).toLocaleTimeString("fr-FR", {
+      hour: "2-digit",
+      minute: "2-digit",
+      timeZone: "UTC",
+    }),
+    hauteur: weather.wave_height_m,
+    periode: weather.wave_period_s,
+  }));
+  if (!chartData.length) {
+    return <p className="muted-copy">—</p>;
+  }
+  return (
+    <div className="recharts-chart">
+      <ResponsiveContainer width="100%" height="100%">
+        <ComposedChart data={chartData} margin={{ top: 10, right: 8, left: -12, bottom: 0 }}>
+          <CartesianGrid strokeDasharray="3 3" opacity={0.18} />
+          <XAxis dataKey="heure" tick={{ fontSize: 12 }} />
+          <YAxis tick={{ fontSize: 12 }} />
+          <Tooltip />
+          <Legend />
+          <Bar dataKey="hauteur" name="Hauteur (m)" fill="#45d6d0" fillOpacity={0.75} radius={[4, 4, 0, 0]} />
+          <Line type="monotone" dataKey="periode" name="Période (s)" stroke="#ffb84d" strokeWidth={2} dot={false} />
+        </ComposedChart>
+      </ResponsiveContainer>
+    </div>
+  );
+}
+
+function WindTempChart({ weatherHistory }: { weatherHistory: WeatherObservation[] }) {
+  const chartData = weatherHistory.map((weather) => ({
+    heure: new Date(weather.observed_at).toLocaleTimeString("fr-FR", {
+      hour: "2-digit",
+      minute: "2-digit",
+      timeZone: "UTC",
+    }),
+    vent: weather.wind_speed_kmh,
+    rafales: weather.wind_gusts_kmh,
+    temp: weather.temperature_c,
+  }));
+  if (!chartData.length) {
+    return <p className="muted-copy">—</p>;
+  }
+  return (
+    <div className="recharts-chart">
+      <ResponsiveContainer width="100%" height="100%">
+        <ComposedChart data={chartData} margin={{ top: 10, right: 8, left: -12, bottom: 0 }}>
+          <CartesianGrid strokeDasharray="3 3" opacity={0.18} />
+          <XAxis dataKey="heure" tick={{ fontSize: 12 }} />
+          <YAxis tick={{ fontSize: 12 }} />
+          <Tooltip />
+          <Legend />
+          <Area type="monotone" dataKey="vent" name="Vent (km/h)" fill="#56a8ff" fillOpacity={0.16} stroke="#56a8ff" strokeWidth={2} />
+          <Line type="monotone" dataKey="rafales" name="Rafales (km/h)" stroke="#ff6d79" strokeWidth={2} dot={false} />
+          <Line type="monotone" dataKey="temp" name="Temp. (°C)" stroke="#ffb84d" strokeWidth={2} dot={false} />
+        </ComposedChart>
+      </ResponsiveContainer>
+    </div>
+  );
+}
+
+function AnalyticsSummaryKpis({
+  vessels,
+  weatherHistory,
+  copy,
+}: {
+  vessels: Vessel[];
+  weatherHistory: WeatherObservation[];
+  copy: (typeof translations)[Locale];
+}) {
+  const validSpeeds = vessels.filter((v) => v.speed_kmh != null && Number.isFinite(v.speed_kmh));
+  const fastest = validSpeeds.reduce<Vessel | null>(
+    (best, cur) => (!best || (cur.speed_kmh ?? 0) > (best.speed_kmh ?? 0) ? cur : best),
+    null,
+  );
+  const validDists = vessels.filter((v) => v.distance_port_km != null && Number.isFinite(v.distance_port_km));
+  const avgDist = validDists.length
+    ? validDists.reduce((sum, v) => sum + v.distance_port_km!, 0) / validDists.length
+    : null;
+  const closest = validDists.reduce<Vessel | null>(
+    (best, cur) => (!best || (cur.distance_port_km ?? Infinity) < (best.distance_port_km ?? Infinity) ? cur : best),
+    null,
+  );
+  const transitCount = vessels.filter((v) => v.zone_status === "TRANSIT").length;
+  const transitPct = vessels.length ? (transitCount / vessels.length) * 100 : null;
+  const alertCount = weatherHistory.filter((w) => {
+    const c = w.conditions?.toUpperCase() ?? "";
+    return c.startsWith("DIFFICILE") || c.startsWith("AGIT");
+  }).length;
+
+  return (
+    <section className="metrics-grid" aria-label="Analytics summary">
+      <article className="metric-card">
+        <div className="metric-card__header">
+          <span className="metric-card__label">{copy.dashboard.kpiMaxSpeed}</span>
+        </div>
+        <strong>{formatNumber(fastest?.speed_kmh)} <small>km/h</small></strong>
+        <span className="metric-card__note">{fastest ? `MMSI ${fastest.mmsi}` : "—"}</span>
+      </article>
+      <article className="metric-card">
+        <div className="metric-card__header">
+          <span className="metric-card__label">{copy.dashboard.kpiAvgDistance}</span>
+        </div>
+        <strong>{formatNumber(avgDist)} <small>km</small></strong>
+        <span className="metric-card__note">
+          {closest ? `${copy.dashboard.kpiClosest}: ${formatNumber(closest.distance_port_km)} km` : "—"}
+        </span>
+      </article>
+      <article className="metric-card">
+        <div className="metric-card__header">
+          <span className="metric-card__label">{copy.dashboard.kpiTransitShare}</span>
+        </div>
+        <strong>{transitPct == null ? "—" : `${formatNumber(transitPct)}%`}</strong>
+        <span className="metric-card__note">{transitCount} / {vessels.length} {copy.dashboard.vesselsUnit}</span>
+      </article>
+      <article className="metric-card">
+        <div className="metric-card__header">
+          <span className="metric-card__label">{copy.dashboard.kpiWeatherAlerts}</span>
+        </div>
+        <strong>{alertCount}</strong>
+        <span className="metric-card__note">/ {weatherHistory.length} {copy.dashboard.kpiObservations}</span>
+      </article>
+    </section>
   );
 }
 
@@ -1732,17 +2021,349 @@ function PipelineControls({
   );
 }
 
+function AccountPage({
+  user,
+  copy,
+  onUserUpdated,
+  onLoggedOutAll,
+}: {
+  user: AuthUser;
+  copy: (typeof translations)[Locale];
+  onUserUpdated: (updated: AuthUser) => void;
+  onLoggedOutAll: () => void;
+}) {
+  const [fullName, setFullName] = useState(user.full_name ?? "");
+  const [email, setEmail] = useState(user.email ?? "");
+  const [profileMsg, setProfileMsg] = useState<string | null>(null);
+  const [profileErr, setProfileErr] = useState<string | null>(null);
+
+  const [currentPassword, setCurrentPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [pwdMsg, setPwdMsg] = useState<string | null>(null);
+  const [pwdErr, setPwdErr] = useState<string | null>(null);
+
+  const [sessions, setSessions] = useState<AuthSessionItem[]>([]);
+  const [auditEvents, setAuditEvents] = useState<AuthAuditItem[]>([]);
+  const [adminUsers, setAdminUsers] = useState<AuthUser[]>([]);
+
+  const loadAccountData = useCallback(async () => {
+    const [sessRes, auditRes] = await Promise.all([
+      fetch("/api/auth/sessions", { credentials: "same-origin" }),
+      fetch("/api/auth/audit-log?limit=25", { credentials: "same-origin" }),
+    ]);
+    if (sessRes.ok) {
+      const payload = (await sessRes.json()) as { sessions: AuthSessionItem[] };
+      setSessions(payload.sessions);
+    }
+    if (auditRes.ok) {
+      const payload = (await auditRes.json()) as { events: AuthAuditItem[] };
+      setAuditEvents(payload.events);
+    }
+    if (user.role === "admin") {
+      const usersRes = await fetch("/api/admin/users", { credentials: "same-origin" });
+      if (usersRes.ok) {
+        const payload = (await usersRes.json()) as { users: AuthUser[] };
+        setAdminUsers(payload.users);
+      }
+    }
+  }, [user.role]);
+
+  useEffect(() => {
+    void loadAccountData();
+  }, [loadAccountData]);
+
+  useEffect(() => {
+    setFullName(user.full_name ?? "");
+    setEmail(user.email ?? "");
+  }, [user.full_name, user.email]);
+
+  const handleSaveProfile = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setProfileMsg(null);
+    setProfileErr(null);
+    const res = await fetch("/api/auth/profile", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      credentials: "same-origin",
+      body: JSON.stringify({ full_name: fullName, email: email || null }),
+    });
+    const body = await res.json().catch(() => null);
+    if (!res.ok) {
+      setProfileErr(body?.detail ?? "Error");
+      return;
+    }
+    onUserUpdated(body.user as AuthUser);
+    setProfileMsg(copy.account.profileSaved);
+    void loadAccountData();
+  };
+
+  const handleChangePassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPwdMsg(null);
+    setPwdErr(null);
+    if (newPassword !== confirmPassword) {
+      setPwdErr(copy.auth.passwordMismatch);
+      return;
+    }
+    const res = await fetch("/api/auth/change-password", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      credentials: "same-origin",
+      body: JSON.stringify({ current_password: currentPassword, new_password: newPassword }),
+    });
+    const body = await res.json().catch(() => null);
+    if (!res.ok) {
+      setPwdErr(body?.detail ?? "Error");
+      return;
+    }
+    setCurrentPassword("");
+    setNewPassword("");
+    setConfirmPassword("");
+    setPwdMsg(copy.account.passwordUpdated);
+    void loadAccountData();
+  };
+
+  const handleRevokeSession = async (sessionId: string) => {
+    const res = await fetch(`/api/auth/sessions/${encodeURIComponent(sessionId)}`, {
+      method: "DELETE",
+      credentials: "same-origin",
+    });
+    if (res.ok) void loadAccountData();
+  };
+
+  const handleLogoutAll = async () => {
+    await fetch("/api/auth/logout-all", { method: "POST", credentials: "same-origin" }).catch(() => null);
+    onLoggedOutAll();
+  };
+
+  const handleAdminUpdate = async (targetId: number, patch: { role?: string; is_active?: boolean }) => {
+    const res = await fetch(`/api/admin/users/${targetId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      credentials: "same-origin",
+      body: JSON.stringify(patch),
+    });
+    if (res.ok) void loadAccountData();
+  };
+
+  return (
+    <div className="tab-content-stack">
+      <div className="account-grid">
+        <article className="panel">
+          <div className="panel-heading">
+            <div>
+              <h2>{copy.account.profileTitle}</h2>
+              <p className="panel-description">{copy.account.profileDesc}</p>
+            </div>
+            <span className="panel-count">{user.role}</span>
+          </div>
+          {profileErr && <div className="error-banner" role="alert"><span>{profileErr}</span></div>}
+          {profileMsg && <div className="success-banner" role="status"><span>{profileMsg}</span></div>}
+          <form className="auth-form" onSubmit={(e) => void handleSaveProfile(e)}>
+            <label className="auth-field">
+              <span>{copy.auth.username}</span>
+              <input type="text" value={user.username} disabled />
+            </label>
+            <label className="auth-field">
+              <span>{copy.auth.fullName}</span>
+              <input type="text" required value={fullName} onChange={(e) => setFullName(e.target.value)} />
+            </label>
+            <label className="auth-field">
+              <span>{copy.account.email}</span>
+              <input type="email" value={email} onChange={(e) => setEmail(e.target.value)} />
+            </label>
+            <button type="submit" className="refresh-button">{copy.account.saveProfile}</button>
+          </form>
+        </article>
+
+        <article className="panel">
+          <div className="panel-heading">
+            <div>
+              <h2>{copy.account.passwordTitle}</h2>
+              <p className="panel-description">{copy.account.passwordDesc}</p>
+            </div>
+          </div>
+          {pwdErr && <div className="error-banner" role="alert"><span>{pwdErr}</span></div>}
+          {pwdMsg && <div className="success-banner" role="status"><span>{pwdMsg}</span></div>}
+          <form className="auth-form" onSubmit={(e) => void handleChangePassword(e)}>
+            <label className="auth-field">
+              <span>{copy.account.currentPassword}</span>
+              <input type="password" required value={currentPassword} onChange={(e) => setCurrentPassword(e.target.value)} />
+            </label>
+            <label className="auth-field">
+              <span>{copy.account.newPassword}</span>
+              <input type="password" required minLength={6} value={newPassword} onChange={(e) => setNewPassword(e.target.value)} />
+            </label>
+            <label className="auth-field">
+              <span>{copy.account.confirmPassword}</span>
+              <input type="password" required minLength={6} value={confirmPassword} onChange={(e) => setConfirmPassword(e.target.value)} />
+            </label>
+            <button type="submit" className="refresh-button">{copy.account.updatePassword}</button>
+          </form>
+        </article>
+      </div>
+
+      <article className="panel">
+        <div className="panel-heading">
+          <div>
+            <h2>{copy.account.sessionsTitle}</h2>
+            <p className="panel-description">{copy.account.sessionsDesc}</p>
+          </div>
+          <button type="button" className="radar-filter" onClick={() => void handleLogoutAll()}>
+            {copy.account.logoutAll}
+          </button>
+        </div>
+        <div className="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>ID</th>
+                <th>User-Agent</th>
+                <th>{copy.account.lastSeen}</th>
+                <th>{copy.account.expires}</th>
+                <th />
+              </tr>
+            </thead>
+            <tbody>
+              {sessions.map((s) => (
+                <tr key={s.session_id}>
+                  <td className="table-mmsi">
+                    {s.session_id}{" "}
+                    {s.is_current && <span className="session-current-badge">{copy.account.currentBadge}</span>}
+                  </td>
+                  <td className="table-coords">{s.user_agent ? s.user_agent.slice(0, 64) : "—"}</td>
+                  <td>{formatTime(s.last_seen_at)}</td>
+                  <td>{formatTime(s.expires_at)}</td>
+                  <td>
+                    {!s.is_current && (
+                      <button
+                        type="button"
+                        className="radar-filter"
+                        onClick={() => void handleRevokeSession(s.session_id)}
+                      >
+                        {copy.account.revoke}
+                      </button>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </article>
+
+      {user.role === "admin" && (
+        <article className="panel">
+          <div className="panel-heading">
+            <div>
+              <h2>{copy.account.adminTitle}</h2>
+              <p className="panel-description">{copy.account.adminDesc}</p>
+            </div>
+            <span className="panel-count">{adminUsers.length}</span>
+          </div>
+          <div className="table-scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>{copy.auth.username}</th>
+                  <th>{copy.auth.fullName}</th>
+                  <th>{copy.account.email}</th>
+                  <th>{copy.account.role}</th>
+                  <th>{copy.account.status}</th>
+                  <th />
+                </tr>
+              </thead>
+              <tbody>
+                {adminUsers.map((u) => (
+                  <tr key={u.id}>
+                    <td className="table-mmsi">{u.username}</td>
+                    <td>{u.full_name ?? "—"}</td>
+                    <td>{u.email ?? "—"}</td>
+                    <td>
+                      <select
+                        className="vessels-sort"
+                        value={u.role}
+                        disabled={u.id === user.id}
+                        onChange={(e) => void handleAdminUpdate(u.id, { role: e.target.value })}
+                      >
+                        <option value="viewer">viewer</option>
+                        <option value="admin">admin</option>
+                      </select>
+                    </td>
+                    <td>{u.is_active ? copy.account.active : copy.account.disabled}</td>
+                    <td>
+                      {u.id !== user.id && (
+                        <button
+                          type="button"
+                          className="radar-filter"
+                          onClick={() => void handleAdminUpdate(u.id, { is_active: !u.is_active })}
+                        >
+                          {u.is_active ? copy.account.disable : copy.account.enable}
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </article>
+      )}
+
+      <article className="panel">
+        <div className="panel-heading">
+          <div>
+            <h2>{copy.account.auditTitle}</h2>
+            <p className="panel-description">{copy.account.auditDesc}</p>
+          </div>
+        </div>
+        <div className="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>{copy.account.date}</th>
+                <th>{copy.account.event}</th>
+                <th>{copy.account.user}</th>
+                <th>{copy.account.ip}</th>
+                <th>{copy.account.detail}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {auditEvents.map((ev) => (
+                <tr key={ev.id}>
+                  <td>{formatTime(ev.event_time)}</td>
+                  <td className="table-mmsi">{ev.event_type}</td>
+                  <td>{ev.username ?? "—"}</td>
+                  <td className="table-coords">{ev.client_ip ?? "—"}</td>
+                  <td>{ev.detail ?? "—"}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </article>
+    </div>
+  );
+}
+
 export default function App() {
   const [theme, setTheme] = useState<Theme>(getInitialTheme);
   const [locale, setLocale] = useState<Locale>(getInitialLocale);
   const t = translations[locale];
   const [authChecking, setAuthChecking] = useState(true);
   const [authUser, setAuthUser] = useState<AuthUser | null>(null);
+  const [authMode, setAuthMode] = useState<"login" | "register" | "forgot">("login");
   const [loginUsername, setLoginUsername] = useState("");
+  const [loginFullName, setLoginFullName] = useState("");
   const [loginPassword, setLoginPassword] = useState("");
+  const [loginConfirm, setLoginConfirm] = useState("");
+  const [resetToken, setResetToken] = useState("");
+  const [devResetToken, setDevResetToken] = useState<string | null>(null);
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
   const [loginError, setLoginError] = useState<string | null>(null);
   const [loginBusy, setLoginBusy] = useState(false);
-  const [activePage, setActivePage] = useState<"dashboard" | "pipeline">("dashboard");
+  const [activePage, setActivePage] = useState<"dashboard" | "pipeline" | "account">("dashboard");
   const [dashboardTab, setDashboardTab] = useState<"overview" | "vessels" | "analytics">("overview");
   const [pipelineJobId, setPipelineJobId] = useState<string | null>(null);
   const [data, setData] = useState<DashboardData | null>(null);
@@ -1821,6 +2442,95 @@ export default function App() {
     }
   };
 
+  const handleRegister = async (event: React.FormEvent) => {
+    event.preventDefault();
+    setLoginError(null);
+    if (loginPassword !== loginConfirm) {
+      setLoginError(t.auth.passwordMismatch);
+      return;
+    }
+    setLoginBusy(true);
+    try {
+      const response = await fetch("/api/auth/register", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify({
+          username: loginUsername,
+          full_name: loginFullName,
+          password: loginPassword,
+        }),
+      });
+      if (!response.ok) {
+        const body = await response.json().catch(() => null);
+        throw new Error(body?.detail ?? t.auth.registerError);
+      }
+      const payload = (await response.json()) as { user: AuthUser };
+      setAuthUser(payload.user);
+      setLoginPassword("");
+      setLoginConfirm("");
+    } catch (reason) {
+      setLoginError(reason instanceof Error ? reason.message : t.auth.registerError);
+    } finally {
+      setLoginBusy(false);
+    }
+  };
+
+  const handleForgotPassword = async (event: React.FormEvent) => {
+    event.preventDefault();
+    setLoginBusy(true);
+    setLoginError(null);
+    setAuthNotice(null);
+    setDevResetToken(null);
+    try {
+      const response = await fetch("/api/auth/forgot-password", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username: loginUsername }),
+      });
+      const body = await response.json().catch(() => null);
+      if (!response.ok) {
+        throw new Error(body?.detail ?? "Error");
+      }
+      setAuthNotice(body?.message ?? "");
+      if (body?.dev_reset_token) {
+        setDevResetToken(body.dev_reset_token);
+        setResetToken(body.dev_reset_token);
+      }
+    } catch (reason) {
+      setLoginError(reason instanceof Error ? reason.message : "Error");
+    } finally {
+      setLoginBusy(false);
+    }
+  };
+
+  const handleResetPassword = async (event: React.FormEvent) => {
+    event.preventDefault();
+    setLoginBusy(true);
+    setLoginError(null);
+    setAuthNotice(null);
+    try {
+      const response = await fetch("/api/auth/reset-password", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token: resetToken, new_password: loginPassword }),
+      });
+      const body = await response.json().catch(() => null);
+      if (!response.ok) {
+        throw new Error(body?.detail ?? "Error");
+      }
+      setAuthMode("login");
+      setLoginPassword("");
+      setResetToken("");
+      setDevResetToken(null);
+      setAuthNotice(t.auth.resetSuccess);
+    } catch (reason) {
+      setLoginError(reason instanceof Error ? reason.message : "Error");
+    } finally {
+      setLoginBusy(false);
+    }
+  };
+
   const handleLogout = async () => {
     await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" }).catch(() => null);
     setAuthUser(null);
@@ -1860,81 +2570,249 @@ export default function App() {
   }
 
   if (!authUser) {
+    const isRegister = authMode === "register";
     return (
-      <div className="auth-shell">
-        <div className="auth-card">
-          <div className="auth-card__brand">
+      <div className="auth-split">
+        <section className="auth-split__left">
+          <div className="auth-split__topbar">
             <img
-              className="brand-logo"
-              src="/tanger-med-logo.png"
+              className="brand-logo auth-split__logo"
+              src={theme === "dark" ? "/tanger-med-logo-dark.png" : "/tanger-med-logo.png"}
               alt="Tanger Med Port Authority"
             />
-          </div>
-          <h1>{t.auth.title}</h1>
-          <p className="auth-card__subtitle">{t.auth.subtitle}</p>
-          {loginError && (
-            <div className="error-banner" role="alert">
-              <span>{loginError}</span>
+            <div className="auth-split__controls">
+              <button
+                className="theme-button"
+                type="button"
+                aria-label={`Switch to ${theme === "dark" ? "light" : "dark"} mode`}
+                onClick={() => setTheme((current) => current === "dark" ? "light" : "dark")}
+              >
+                {theme === "dark" ? (
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <circle cx="12" cy="12" r="4" />
+                    <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+                  </svg>
+                ) : (
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+                  </svg>
+                )}
+              </button>
+              <div className="locale-switcher" role="group" aria-label="Language">
+                {(["fr", "en", "es"] as const).map((lang) => (
+                  <button
+                    key={lang}
+                    type="button"
+                    className={`locale-button${locale === lang ? " is-active" : ""}`}
+                    aria-pressed={locale === lang}
+                    onClick={() => setLocale(lang)}
+                  >
+                    {lang.toUpperCase()}
+                  </button>
+                ))}
+              </div>
             </div>
-          )}
-          <form className="auth-form" onSubmit={(e) => void handleLogin(e)}>
-            <label className="auth-field">
-              <span>{t.auth.username}</span>
-              <input
-                type="text"
-                autoComplete="username"
-                required
-                value={loginUsername}
-                onChange={(e) => setLoginUsername(e.target.value)}
-              />
-            </label>
-            <label className="auth-field">
-              <span>{t.auth.password}</span>
-              <input
-                type="password"
-                autoComplete="current-password"
-                required
-                value={loginPassword}
-                onChange={(e) => setLoginPassword(e.target.value)}
-              />
-            </label>
-            <button type="submit" className="refresh-button auth-submit" disabled={loginBusy}>
-              {loginBusy ? t.auth.signingIn : t.auth.signIn}
-            </button>
-          </form>
-          <div className="auth-card__footer">
-            <button
-              className="theme-button"
-              type="button"
-              aria-label={`Switch to ${theme === "dark" ? "light" : "dark"} mode`}
-              onClick={() => setTheme((current) => current === "dark" ? "light" : "dark")}
-            >
-              {theme === "dark" ? (
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                  <circle cx="12" cy="12" r="4" />
-                  <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
-                </svg>
-              ) : (
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                  <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
-                </svg>
-              )}
-            </button>
-            <div className="locale-switcher" role="group" aria-label="Language">
-              {(["fr", "en", "es"] as const).map((lang) => (
-                <button
-                  key={lang}
-                  type="button"
-                  className={`locale-button${locale === lang ? " is-active" : ""}`}
-                  aria-pressed={locale === lang}
-                  onClick={() => setLocale(lang)}
+          </div>
+
+          <div className="auth-card auth-card--split">
+            <h1>
+              {authMode === "register"
+                ? t.auth.registerTitle
+                : authMode === "forgot"
+                  ? t.auth.forgotTitle
+                  : t.auth.title}
+            </h1>
+            <p className="auth-card__subtitle">
+              {authMode === "register"
+                ? t.auth.registerSubtitle
+                : authMode === "forgot"
+                  ? t.auth.forgotSubtitle
+                  : t.auth.subtitle}
+            </p>
+            {loginError && (
+              <div className="error-banner" role="alert">
+                <span>{loginError}</span>
+              </div>
+            )}
+            {authNotice && (
+              <div className="success-banner" role="status">
+                <span>{authNotice}</span>
+              </div>
+            )}
+            {authMode === "forgot" ? (
+              <>
+                <form className="auth-form" onSubmit={(e) => void handleForgotPassword(e)}>
+                  <label className="auth-field">
+                    <span>{t.auth.username}</span>
+                    <input
+                      type="text"
+                      required
+                      value={loginUsername}
+                      onChange={(e) => setLoginUsername(e.target.value)}
+                    />
+                  </label>
+                  <button type="submit" className="refresh-button auth-submit" disabled={loginBusy}>
+                    {loginBusy ? t.auth.sendingResetToken : t.auth.sendResetToken}
+                  </button>
+                </form>
+                {devResetToken && (
+                  <p className="dev-token-note">
+                    {t.auth.devTokenLabel} <code>{devResetToken}</code>
+                  </p>
+                )}
+                <form className="auth-form auth-form--spaced" onSubmit={(e) => void handleResetPassword(e)}>
+                  <label className="auth-field">
+                    <span>{t.auth.resetToken}</span>
+                    <input
+                      type="text"
+                      required
+                      value={resetToken}
+                      onChange={(e) => setResetToken(e.target.value)}
+                    />
+                  </label>
+                  <label className="auth-field">
+                    <span>{t.auth.newPassword}</span>
+                    <input
+                      type="password"
+                      required
+                      minLength={6}
+                      value={loginPassword}
+                      onChange={(e) => setLoginPassword(e.target.value)}
+                    />
+                  </label>
+                  <button type="submit" className="refresh-button auth-submit" disabled={loginBusy}>
+                    {loginBusy ? t.auth.resetting : t.auth.resetPasswordBtn}
+                  </button>
+                </form>
+                <div className="auth-switch">
+                  <button
+                    type="button"
+                    className="auth-switch__link"
+                    onClick={() => {
+                      setAuthMode("login");
+                      setLoginError(null);
+                      setAuthNotice(null);
+                    }}
+                  >
+                    {t.auth.backToLogin}
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <form
+                  className="auth-form"
+                  onSubmit={(e) => void (isRegister ? handleRegister(e) : handleLogin(e))}
                 >
-                  {lang.toUpperCase()}
-                </button>
-              ))}
-            </div>
+                  {isRegister && (
+                    <label className="auth-field">
+                      <span>{t.auth.fullName}</span>
+                      <input
+                        type="text"
+                        autoComplete="name"
+                        required
+                        value={loginFullName}
+                        onChange={(e) => setLoginFullName(e.target.value)}
+                      />
+                    </label>
+                  )}
+                  <label className="auth-field">
+                    <span>{t.auth.username}</span>
+                    <input
+                      type="text"
+                      autoComplete="username"
+                      required
+                      minLength={isRegister ? 3 : 1}
+                      value={loginUsername}
+                      onChange={(e) => setLoginUsername(e.target.value)}
+                    />
+                  </label>
+                  <label className="auth-field">
+                    <span>{t.auth.password}</span>
+                    <input
+                      type="password"
+                      autoComplete={isRegister ? "new-password" : "current-password"}
+                      required
+                      minLength={isRegister ? 6 : 1}
+                      value={loginPassword}
+                      onChange={(e) => setLoginPassword(e.target.value)}
+                    />
+                  </label>
+                  {isRegister && (
+                    <label className="auth-field">
+                      <span>{t.auth.confirmPassword}</span>
+                      <input
+                        type="password"
+                        autoComplete="new-password"
+                        required
+                        minLength={6}
+                        value={loginConfirm}
+                        onChange={(e) => setLoginConfirm(e.target.value)}
+                      />
+                    </label>
+                  )}
+                  {!isRegister && (
+                    <div className="auth-forgot-row">
+                      <button
+                        type="button"
+                        className="auth-switch__link"
+                        onClick={() => {
+                          setAuthMode("forgot");
+                          setLoginError(null);
+                          setAuthNotice(null);
+                        }}
+                      >
+                        {t.auth.forgotPassword}
+                      </button>
+                    </div>
+                  )}
+                  <button type="submit" className="refresh-button auth-submit" disabled={loginBusy}>
+                    {isRegister
+                      ? loginBusy
+                        ? t.auth.registering
+                        : t.auth.register
+                      : loginBusy
+                        ? t.auth.signingIn
+                        : t.auth.signIn}
+                  </button>
+                </form>
+                <div className="auth-switch">
+                  <span>{isRegister ? t.auth.haveAccount : t.auth.noAccount}</span>
+                  <button
+                    type="button"
+                    className="auth-switch__link"
+                    onClick={() => {
+                      setAuthMode(isRegister ? "login" : "register");
+                      setLoginError(null);
+                      setAuthNotice(null);
+                    }}
+                  >
+                    {isRegister ? t.auth.switchToLogin : t.auth.switchToRegister}
+                  </button>
+                </div>
+              </>
+            )}
           </div>
-        </div>
+
+          <div className="auth-split__footer">
+            <span>Tanger Med Live Radar</span>
+            <span>AIS · Open-Meteo · PostgreSQL</span>
+          </div>
+        </section>
+
+        <aside className="auth-split__right" aria-hidden="true">
+          <img
+            className="auth-split__image"
+            src="/tanger-med-header.jpg"
+            alt=""
+          />
+          <div className="auth-split__scrim" />
+          <div className="auth-split__copy">
+            <span className="auth-split__eyebrow">{t.auth.heroEyebrow}</span>
+            <h2>{t.auth.heroTitle}</h2>
+            <p>{t.auth.heroDesc}</p>
+          </div>
+        </aside>
       </div>
     );
   }
@@ -1946,7 +2824,7 @@ export default function App() {
           <div className="radar-standalone__title">
             <img
               className="brand-logo"
-              src="/tanger-med-logo.png"
+              src={theme === "dark" ? "/tanger-med-logo-dark.png" : "/tanger-med-logo.png"}
               alt="Tanger Med Port Authority"
             />
             <div>
@@ -1975,22 +2853,21 @@ export default function App() {
           <a className="brand" href="/" aria-label="Tanger Med Radar home">
             <img
               className="brand-logo brand-logo--sidebar"
-              src="/tanger-med-logo.png"
+              src={theme === "dark" ? "/tanger-med-logo-dark.png" : "/tanger-med-logo.png"}
               alt="Tanger Med Port Authority"
             />
           </a>
         </div>
         <div className="sidebar__content">
           <div className="sidebar-group">
-            <span className="sidebar-group__label">{t.sidebarGroup}</span>
             <nav className="sidebar-nav" aria-label="Main navigation">
               <button
                 type="button"
-                className={`sidebar-nav__item${activePage === "dashboard" && dashboardTab !== "vessels" ? " is-active" : ""}`}
-                aria-current={activePage === "dashboard" && dashboardTab !== "vessels" ? "page" : undefined}
+                className={`sidebar-nav__item${activePage === "dashboard" && dashboardTab === "overview" ? " is-active" : ""}`}
+                aria-current={activePage === "dashboard" && dashboardTab === "overview" ? "page" : undefined}
                 onClick={() => {
                   setActivePage("dashboard");
-                  if (dashboardTab === "vessels") setDashboardTab("overview");
+                  setDashboardTab("overview");
                 }}
               >
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -1999,7 +2876,7 @@ export default function App() {
                   <rect width="7" height="9" x="14" y="12" rx="1" />
                   <rect width="7" height="5" x="3" y="16" rx="1" />
                 </svg>
-                {t.navigation.dashboard}
+                {t.tabs.overview}
               </button>
               <button
                 type="button"
@@ -2015,7 +2892,22 @@ export default function App() {
                   <path d="M19.38 20A11.6 11.6 0 0 0 21 14l-9-4-9 4c0 2.9.94 5.34 2.81 7.76" />
                   <path d="M19 13V7a2 2 0 0 0-2-2H7a2 2 0 0 0-2 2v6" />
                 </svg>
-                {t.navigation.vessels}
+                {t.tabs.vessels}
+              </button>
+              <button
+                type="button"
+                className={`sidebar-nav__item${activePage === "dashboard" && dashboardTab === "analytics" ? " is-active" : ""}`}
+                aria-current={activePage === "dashboard" && dashboardTab === "analytics" ? "page" : undefined}
+                onClick={() => {
+                  setActivePage("dashboard");
+                  setDashboardTab("analytics");
+                }}
+              >
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M3 3v18h18" />
+                  <path d="m19 9-5 5-4-4-3 3" />
+                </svg>
+                {t.tabs.analytics}
               </button>
               <button
                 type="button"
@@ -2029,6 +2921,18 @@ export default function App() {
                   <rect width="8" height="8" x="13" y="13" rx="2" />
                 </svg>
                 {t.navigation.pipeline}
+              </button>
+              <button
+                type="button"
+                className={`sidebar-nav__item${activePage === "account" ? " is-active" : ""}`}
+                aria-current={activePage === "account" ? "page" : undefined}
+                onClick={() => setActivePage("account")}
+              >
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <circle cx="12" cy="8" r="5" />
+                  <path d="M20 21a8 8 0 0 0-16 0" />
+                </svg>
+                {t.account.nav}
               </button>
             </nav>
           </div>
@@ -2090,65 +2994,70 @@ export default function App() {
       </aside>
 
       <main className="app-main">
-        {activePage === "dashboard" && (
-          <section className="port-hero">
-            <img
-              className="port-hero__image"
-              src="/tanger-med-header.jpg"
-              alt="Tanger Med Port"
-            />
-            <div className="port-hero__scrim" />
-            <div className="port-hero__content">
-              <div>
-                <div className="port-hero__badge">
-                  <span className="data-freshness__dot" />
-                  <span>Tanger Med · {data?.vessels.length ?? 0} {t.dashboard.vesselsUnit}</span>
+        {(() => {
+          const hero =
+            activePage === "account"
+              ? {
+                  image: "/banner-analytics.jpg",
+                  title: t.account.title,
+                  description: t.account.description,
+                  showRefresh: false,
+                }
+              : activePage === "pipeline"
+              ? {
+                  image: "/banner-pipeline.jpg",
+                  title: t.pipeline.title,
+                  description: t.pipeline.description,
+                  showRefresh: false,
+                }
+              : dashboardTab === "vessels"
+                ? {
+                    image: "/banner-vessels.jpg",
+                    title: t.tabs.vessels,
+                    description: t.dashboard.latestDetailsDesc,
+                    showRefresh: true,
+                  }
+                : dashboardTab === "analytics"
+                  ? {
+                      image: "/banner-analytics.jpg",
+                      title: t.tabs.analytics,
+                      description: t.dashboard.weatherTrafficChartDesc,
+                      showRefresh: true,
+                    }
+                  : {
+                      image: "/tanger-med-header.jpg",
+                      title: t.dashboard.title,
+                      description: t.dashboard.description,
+                      showRefresh: true,
+                    };
+          return (
+            <section className="port-hero">
+              <img
+                className="port-hero__image"
+                src={hero.image}
+                alt={hero.title}
+              />
+              <div className="port-hero__scrim" />
+              <div className="port-hero__content">
+                <div>
+                  <h1>{hero.title}</h1>
+                  <p>{hero.description}</p>
                 </div>
-                <h1>{t.dashboard.title}</h1>
-                <p>{t.dashboard.description}</p>
+                {hero.showRefresh && (
+                  <div className="page-heading__actions">
+                    <button className="refresh-button port-hero__refresh" onClick={() => void refresh()} disabled={loading}>
+                      <span className={loading ? "refresh-icon refresh-icon--loading" : "refresh-icon"}>↻</span>
+                      {t.actions.refresh}
+                    </button>
+                  </div>
+                )}
               </div>
-              <div className="page-heading__actions">
-                <button className="refresh-button port-hero__refresh" onClick={() => void refresh()} disabled={loading}>
-                  <span className={loading ? "refresh-icon refresh-icon--loading" : "refresh-icon"}>↻</span>
-                  {t.actions.refresh}
-                </button>
-              </div>
-            </div>
-          </section>
-        )}
+            </section>
+          );
+        })()}
         <div className="app-content">
           {activePage === "dashboard" ? (
             <>
-              <div className="shadcn-tabs" role="tablist" aria-label="Dashboard views">
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={dashboardTab === "overview"}
-                  className={`shadcn-tab${dashboardTab === "overview" ? " is-active" : ""}`}
-                  onClick={() => setDashboardTab("overview")}
-                >
-                  {t.tabs.overview}
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={dashboardTab === "vessels"}
-                  className={`shadcn-tab${dashboardTab === "vessels" ? " is-active" : ""}`}
-                  onClick={() => setDashboardTab("vessels")}
-                >
-                  {t.tabs.vessels}
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={dashboardTab === "analytics"}
-                  className={`shadcn-tab${dashboardTab === "analytics" ? " is-active" : ""}`}
-                  onClick={() => setDashboardTab("analytics")}
-                >
-                  {t.tabs.analytics}
-                </button>
-              </div>
-
               {error && (
                 <div className="error-banner" role="alert">
                   <strong>Données du tableau de bord indisponibles</strong>
@@ -2245,7 +3154,7 @@ export default function App() {
                           <h2>{t.dashboard.weatherTitle}</h2>
                         </div>
                       </div>
-                      <WeatherCard weather={data?.weather ?? null} />
+                      <WeatherCard weather={data?.weather ?? null} copy={t} />
                     </article>
                   </section>
 
@@ -2278,6 +3187,11 @@ export default function App() {
                 </div>
               ) : (
                 <div className="tab-content-stack">
+                  <AnalyticsSummaryKpis
+                    vessels={data?.vessels ?? []}
+                    weatherHistory={data?.weather_history ?? []}
+                    copy={t}
+                  />
                   <section className="dashboard-charts-grid" aria-label="Dashboard analytics">
                     <article className="panel dashboard-chart-panel">
                       <div className="panel-heading">
@@ -2291,6 +3205,33 @@ export default function App() {
                     <article className="panel dashboard-chart-panel">
                       <div className="panel-heading">
                         <div>
+                          <h2>{t.dashboard.distanceChart}</h2>
+                          <p className="panel-description">{t.dashboard.distanceChartDesc}</p>
+                        </div>
+                      </div>
+                      <DistanceHistogram vessels={data?.vessels ?? []} />
+                    </article>
+                    <article className="panel dashboard-chart-panel">
+                      <div className="panel-heading">
+                        <div>
+                          <h2>{t.dashboard.scatterChart}</h2>
+                          <p className="panel-description">{t.dashboard.scatterChartDesc}</p>
+                        </div>
+                      </div>
+                      <SpeedDistanceScatter vessels={data?.vessels ?? []} />
+                    </article>
+                    <article className="panel dashboard-chart-panel">
+                      <div className="panel-heading">
+                        <div>
+                          <h2>{t.dashboard.zoneSpeedChart}</h2>
+                          <p className="panel-description">{t.dashboard.zoneSpeedChartDesc}</p>
+                        </div>
+                      </div>
+                      <ZoneSpeedChart vessels={data?.vessels ?? []} />
+                    </article>
+                    <article className="panel dashboard-chart-panel">
+                      <div className="panel-heading">
+                        <div>
                           <h2>{t.dashboard.weatherTrafficChart}</h2>
                           <p className="panel-description">{t.dashboard.weatherTrafficChartDesc}</p>
                         </div>
@@ -2299,6 +3240,24 @@ export default function App() {
                         weatherHistory={data?.weather_history ?? []}
                         traffic={data?.traffic ?? []}
                       />
+                    </article>
+                    <article className="panel dashboard-chart-panel">
+                      <div className="panel-heading">
+                        <div>
+                          <h2>{t.dashboard.windTempChart}</h2>
+                          <p className="panel-description">{t.dashboard.windTempChartDesc}</p>
+                        </div>
+                      </div>
+                      <WindTempChart weatherHistory={data?.weather_history ?? []} />
+                    </article>
+                    <article className="panel dashboard-chart-panel">
+                      <div className="panel-heading">
+                        <div>
+                          <h2>{t.dashboard.wavesChart}</h2>
+                          <p className="panel-description">{t.dashboard.wavesChartDesc}</p>
+                        </div>
+                      </div>
+                      <WavesChart weatherHistory={data?.weather_history ?? []} />
                     </article>
                     <article className="panel dashboard-chart-panel dashboard-chart-panel--quality">
                       <div className="panel-heading">
@@ -2313,14 +3272,19 @@ export default function App() {
                 </div>
               )}
             </>
+          ) : activePage === "account" ? (
+            <AccountPage
+              user={authUser}
+              copy={t}
+              onUserUpdated={setAuthUser}
+              onLoggedOutAll={() => {
+                setAuthUser(null);
+                setData(null);
+                setActivePage("dashboard");
+              }}
+            />
           ) : (
             <>
-              <section className="page-heading">
-                <div>
-                  <h1>{t.pipeline.title}</h1>
-                  <p>{t.pipeline.description}</p>
-                </div>
-              </section>
               <PipelineStudio />
               <PipelineControls
                 jobId={pipelineJobId}
