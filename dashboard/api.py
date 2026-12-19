@@ -1,23 +1,27 @@
 import base64
 import copy
+import hashlib
+import hmac
 import json
 import logging
 import os
 import re
+import secrets
 import subprocess
 import sys
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from datetime import date as Date
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
 import psycopg2
-from fastapi import FastAPI, HTTPException, Query, status
+from fastapi import FastAPI, HTTPException, Query, Request as FastAPIRequest, Response, status
 from pydantic import BaseModel, Field, StrictInt
 
 from consumer.db_config import connect
@@ -39,7 +43,6 @@ from consumer.pipeline_spec_store import (
 )
 
 logger = logging.getLogger(__name__)
-app = FastAPI(title="Tanger Med Live Radar API", version="1.0.0")
 AIRFLOW_API_URL = os.environ.get(
     "AIRFLOW_API_URL", "http://host.docker.internal:8081/api/v1"
 ).rstrip("/")
@@ -60,6 +63,151 @@ _pipeline_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pipel
 _pipeline_lock = threading.Lock()
 _pipeline_jobs = {}
 _active_pipeline_job_id = None
+AUTO_PIPELINE_SECONDS = max(0, int(os.environ.get("AUTO_PIPELINE_SECONDS", "0") or "0"))
+AUTO_WEATHER_SECONDS = max(60, int(os.environ.get("AUTO_WEATHER_SECONDS", "900") or "900"))
+
+
+def _run_script_quiet(script_name, extra_args=()):
+    command = [
+        sys.executable,
+        str(PIPELINE_PROJECT_DIR / "consumer" / script_name),
+        *extra_args,
+    ]
+    completed = subprocess.run(
+        command,
+        cwd=str(PIPELINE_PROJECT_DIR),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=PIPELINE_JOB_TIMEOUT_SECONDS,
+        check=False,
+    )
+    output = "\n".join(part for part in (completed.stdout, completed.stderr) if part).strip()
+    if completed.returncode != 0 or "Connexion PostgreSQL impossible" in output:
+        logger.warning("Auto-sync %s failed (rc=%s): %s", script_name, completed.returncode, output[-400:])
+        return False
+    return True
+
+
+def _auto_pipeline_loop(interval_seconds, stop_event):
+    consumer_proc = None
+    last_weather_at = 0.0
+    consumer_script = str(PIPELINE_PROJECT_DIR / "consumer" / "ais_consumer.py")
+
+    def ensure_consumer():
+        nonlocal consumer_proc
+        if consumer_proc is not None and consumer_proc.poll() is None:
+            return
+        consumer_proc = subprocess.Popen(
+            [sys.executable, consumer_script],
+            cwd=str(PIPELINE_PROJECT_DIR),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        logger.info("Auto-sync started ais_consumer.py (pid=%s)", consumer_proc.pid)
+
+    try:
+        ensure_consumer()
+        if stop_event.wait(10):
+            return
+        while not stop_event.is_set():
+            ensure_consumer()
+            with _pipeline_lock:
+                busy = _active_pipeline_job_id is not None
+            if not busy:
+                now = datetime.now(timezone.utc)
+                date_str = now.strftime("%Y-%m-%d")
+                hour_str = now.strftime("%H")
+                bronze_file = (
+                    PIPELINE_PROJECT_DIR
+                    / "data"
+                    / "bronze"
+                    / f"date={date_str}"
+                    / f"hour={hour_str}"
+                    / "events.jsonl"
+                )
+                if bronze_file.is_file():
+                    part_args = ("--date", date_str, "--hour", hour_str)
+                    for key in ("validate", "record_metrics", "load_silver", "transform", "gold"):
+                        if stop_event.is_set():
+                            break
+                        if not _run_script_quiet(PIPELINE_SCRIPTS[key], part_args):
+                            break
+                if not stop_event.is_set() and (now.timestamp() - last_weather_at) >= AUTO_WEATHER_SECONDS:
+                    if _run_script_quiet("weather.py"):
+                        last_weather_at = now.timestamp()
+            stop_event.wait(interval_seconds)
+    finally:
+        if consumer_proc is not None and consumer_proc.poll() is None:
+            consumer_proc.terminate()
+            try:
+                consumer_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                consumer_proc.kill()
+
+
+@asynccontextmanager
+async def _app_lifespan(_app: FastAPI):
+    stop_event = threading.Event()
+    worker = None
+    if AUTO_PIPELINE_SECONDS > 0:
+        worker = threading.Thread(
+            target=_auto_pipeline_loop,
+            args=(AUTO_PIPELINE_SECONDS, stop_event),
+            name="auto-pipeline",
+            daemon=True,
+        )
+        worker.start()
+    try:
+        yield
+    finally:
+        stop_event.set()
+        if worker is not None:
+            worker.join(timeout=10)
+
+
+app = FastAPI(title="Tanger Med Live Radar API", version="1.0.0", lifespan=_app_lifespan)
+
+
+class LoginRequest(BaseModel):
+    username: str = Field(min_length=1, max_length=100)
+    password: str = Field(min_length=1, max_length=200)
+
+
+class RegisterRequest(BaseModel):
+    username: str = Field(min_length=3, max_length=50, pattern=r"^[a-zA-Z0-9_-]+$")
+    full_name: str = Field(min_length=1, max_length=120)
+    email: str | None = Field(default=None, max_length=254)
+    password: str = Field(min_length=6, max_length=200)
+
+
+class ProfileUpdateRequest(BaseModel):
+    full_name: str = Field(min_length=1, max_length=120)
+    email: str | None = Field(default=None, max_length=254)
+
+
+class ChangePasswordRequest(BaseModel):
+    current_password: str = Field(min_length=1, max_length=200)
+    new_password: str = Field(min_length=6, max_length=200)
+
+
+class ForgotPasswordRequest(BaseModel):
+    username: str = Field(min_length=1, max_length=100)
+
+
+class ResetPasswordRequest(BaseModel):
+    token: str = Field(min_length=10, max_length=200)
+    new_password: str = Field(min_length=6, max_length=200)
+
+
+class GoogleAuthRequest(BaseModel):
+    credential: str = Field(min_length=20, max_length=4096)
+
+
+class AdminUserUpdateRequest(BaseModel):
+    role: str | None = Field(default=None, pattern=r"^(admin|viewer)$")
+    is_active: bool | None = None
 
 
 class PartitionRequest(BaseModel):
@@ -123,8 +271,6 @@ def _airflow_get(path, params=None):
 
 
 def _airflow_get_json(path, params=None):
-    import json
-
     try:
         return json.loads(_airflow_get(path, params))
     except ValueError as exc:
@@ -373,6 +519,859 @@ def _read_rows(cursor, query):
     return [dict(zip(columns, row)) for row in cursor.fetchall()]
 
 
+SESSION_COOKIE_NAME = "radar_session"
+SESSION_TTL_HOURS = 24
+
+
+def _verify_scrypt_password(password: str, stored_hash: str) -> bool:
+    try:
+        alg, n_str, r_str, p_str, salt_hex, digest_hex = stored_hash.split("$")
+        if alg != "scrypt":
+            return False
+        salt = bytes.fromhex(salt_hex)
+        expected = bytes.fromhex(digest_hex)
+        derived = hashlib.scrypt(
+            password.encode("utf-8"),
+            salt=salt,
+            n=int(n_str),
+            r=int(r_str),
+            p=int(p_str),
+            dklen=len(expected),
+        )
+        return hmac.compare_digest(derived, expected)
+    except (ValueError, TypeError):
+        return False
+
+
+def _hash_scrypt_password(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    digest = hashlib.scrypt(
+        password.encode("utf-8"),
+        salt=salt,
+        n=16384,
+        r=8,
+        p=1,
+        dklen=32,
+    )
+    return f"scrypt$16384$8$1${salt.hex()}${digest.hex()}"
+
+
+def _hash_session_token(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _log_auth_event(cur, username: str | None, event_type: str, client_ip: str | None, detail: str):
+    cur.execute(
+        """
+        INSERT INTO auth_audit_log (event_time, username, event_type, client_ip, detail)
+        VALUES (NOW(), %s, %s, %s, %s);
+        """,
+        (username, event_type, client_ip, detail),
+    )
+
+
+def _ensure_auth_schema(cur):
+    cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS email TEXT;")
+    cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS google_sub TEXT;")
+    cur.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS users_google_sub_idx ON users (google_sub) WHERE google_sub IS NOT NULL;"
+    )
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS password_reset_tokens (
+            token_hash TEXT PRIMARY KEY,
+            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            expires_at TIMESTAMPTZ NOT NULL,
+            used_at TIMESTAMPTZ
+        );
+        """
+    )
+
+
+def _get_session_user(cur, request: FastAPIRequest):
+    token = request.cookies.get(SESSION_COOKIE_NAME)
+    if not token:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Not authenticated.")
+    token_hash = _hash_session_token(token)
+    cur.execute(
+        """
+        SELECT u.id, u.username, u.full_name, u.email, u.role, u.created_at, u.last_login_at
+        FROM user_sessions s
+        JOIN users u ON u.id = s.user_id
+        WHERE s.token_hash = %s
+          AND s.expires_at > NOW()
+          AND u.is_active = TRUE;
+        """,
+        (token_hash,),
+    )
+    row = cur.fetchone()
+    if not row:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Session expired or invalid.",
+        )
+    return {
+        "id": row[0],
+        "username": row[1],
+        "full_name": row[2],
+        "email": row[3],
+        "role": row[4],
+        "created_at": row[5].isoformat() if row[5] else None,
+        "last_login_at": row[6].isoformat() if row[6] else None,
+    }, token_hash
+
+
+@app.post("/api/auth/login")
+def auth_login(payload: LoginRequest, request: FastAPIRequest, response: Response):
+    username = payload.username.strip()
+    client_ip = request.client.host if request.client else None
+    user_agent = request.headers.get("user-agent", "")[:500]
+    conn = None
+    try:
+        conn = connect()
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT id, username, full_name, role, password_hash, is_active
+                    FROM users
+                    WHERE username = %s;
+                    """,
+                    (username,),
+                )
+                row = cur.fetchone()
+                if not row or not row[5] or not _verify_scrypt_password(payload.password, row[4]):
+                    _log_auth_event(cur, username, "login_failed", client_ip, "Invalid credentials")
+                    raise HTTPException(
+                        status_code=status.HTTP_401_UNAUTHORIZED,
+                        detail="Invalid username or password.",
+                    )
+
+                user_id, db_username, full_name, role, _, _ = row
+                token = secrets.token_urlsafe(32)
+                token_hash = _hash_session_token(token)
+                expires_at = datetime.now(timezone.utc) + timedelta(hours=SESSION_TTL_HOURS)
+                cur.execute(
+                    """
+                    INSERT INTO user_sessions (token_hash, user_id, created_at, expires_at, last_seen_at, user_agent)
+                    VALUES (%s, %s, NOW(), %s, NOW(), %s);
+                    """,
+                    (token_hash, user_id, expires_at, user_agent),
+                )
+                cur.execute(
+                    "UPDATE users SET last_login_at = NOW() WHERE id = %s;",
+                    (user_id,),
+                )
+                _log_auth_event(cur, db_username, "login_success", client_ip, "Session created")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Auth login failed")
+        raise HTTPException(status_code=503, detail=f"Auth database error: {exc}") from exc
+    finally:
+        if conn is not None:
+            conn.close()
+
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=token,
+        httponly=True,
+        samesite="lax",
+        max_age=SESSION_TTL_HOURS * 3600,
+        path="/",
+    )
+    return {
+        "user": {
+            "id": user_id,
+            "username": db_username,
+            "full_name": full_name,
+            "role": role,
+        }
+    }
+
+
+@app.get("/api/auth/me")
+def auth_me(request: FastAPIRequest):
+    conn = None
+    try:
+        conn = connect()
+        with conn:
+            with conn.cursor() as cur:
+                _ensure_auth_schema(cur)
+                user, token_hash = _get_session_user(cur, request)
+                cur.execute(
+                    "UPDATE user_sessions SET last_seen_at = NOW() WHERE token_hash = %s;",
+                    (token_hash,),
+                )
+                return {"authenticated": True, "user": user}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Auth session lookup failed")
+        raise HTTPException(status_code=503, detail=f"Auth database error: {exc}") from exc
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+@app.patch("/api/auth/profile")
+def auth_update_profile(payload: ProfileUpdateRequest, request: FastAPIRequest):
+    full_name = payload.full_name.strip()
+    email = payload.email.strip() if payload.email else None
+    client_ip = request.client.host if request.client else None
+    conn = None
+    try:
+        conn = connect()
+        with conn:
+            with conn.cursor() as cur:
+                _ensure_auth_schema(cur)
+                user, _ = _get_session_user(cur, request)
+                cur.execute(
+                    """
+                    UPDATE users
+                    SET full_name = %s, email = %s
+                    WHERE id = %s
+                    RETURNING id, username, full_name, email, role, created_at, last_login_at;
+                    """,
+                    (full_name, email, user["id"]),
+                )
+                row = cur.fetchone()
+                _log_auth_event(cur, user["username"], "profile_updated", client_ip, "Profile fields updated")
+                return {
+                    "user": {
+                        "id": row[0],
+                        "username": row[1],
+                        "full_name": row[2],
+                        "email": row[3],
+                        "role": row[4],
+                        "created_at": row[5].isoformat() if row[5] else None,
+                        "last_login_at": row[6].isoformat() if row[6] else None,
+                    }
+                }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Profile update failed")
+        raise HTTPException(status_code=503, detail=f"Auth database error: {exc}") from exc
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+@app.post("/api/auth/change-password")
+def auth_change_password(payload: ChangePasswordRequest, request: FastAPIRequest):
+    client_ip = request.client.host if request.client else None
+    conn = None
+    try:
+        conn = connect()
+        with conn:
+            with conn.cursor() as cur:
+                _ensure_auth_schema(cur)
+                user, current_token_hash = _get_session_user(cur, request)
+                cur.execute("SELECT password_hash FROM users WHERE id = %s;", (user["id"],))
+                row = cur.fetchone()
+                if not row or not _verify_scrypt_password(payload.current_password, row[0]):
+                    _log_auth_event(cur, user["username"], "password_change_failed", client_ip, "Wrong current password")
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="Current password is incorrect.",
+                    )
+                new_hash = _hash_scrypt_password(payload.new_password)
+                cur.execute("UPDATE users SET password_hash = %s WHERE id = %s;", (new_hash, user["id"]))
+                cur.execute(
+                    "DELETE FROM user_sessions WHERE user_id = %s AND token_hash <> %s;",
+                    (user["id"], current_token_hash),
+                )
+                revoked = cur.rowcount
+                _log_auth_event(
+                    cur,
+                    user["username"],
+                    "password_changed",
+                    client_ip,
+                    f"Password updated; {revoked} other session(s) revoked",
+                )
+                return {"status": "password_updated", "revoked_other_sessions": revoked}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Password change failed")
+        raise HTTPException(status_code=503, detail=f"Auth database error: {exc}") from exc
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+@app.get("/api/auth/sessions")
+def auth_list_sessions(request: FastAPIRequest):
+    conn = None
+    try:
+        conn = connect()
+        with conn:
+            with conn.cursor() as cur:
+                _ensure_auth_schema(cur)
+                user, current_token_hash = _get_session_user(cur, request)
+                cur.execute(
+                    """
+                    SELECT token_hash, created_at, expires_at, last_seen_at, user_agent
+                    FROM user_sessions
+                    WHERE user_id = %s AND expires_at > NOW()
+                    ORDER BY last_seen_at DESC;
+                    """,
+                    (user["id"],),
+                )
+                sessions = []
+                for token_hash, created_at, expires_at, last_seen_at, user_agent in cur.fetchall():
+                    sessions.append(
+                        {
+                            "session_id": token_hash[:12],
+                            "created_at": created_at.isoformat() if created_at else None,
+                            "expires_at": expires_at.isoformat() if expires_at else None,
+                            "last_seen_at": last_seen_at.isoformat() if last_seen_at else None,
+                            "user_agent": user_agent or "",
+                            "is_current": token_hash == current_token_hash,
+                        }
+                    )
+                return {"sessions": sessions}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Session listing failed")
+        raise HTTPException(status_code=503, detail=f"Auth database error: {exc}") from exc
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+@app.delete("/api/auth/sessions/{session_id}")
+def auth_revoke_session(session_id: str, request: FastAPIRequest):
+    if len(session_id) < 8:
+        raise HTTPException(status_code=400, detail="Invalid session identifier.")
+    client_ip = request.client.host if request.client else None
+    conn = None
+    try:
+        conn = connect()
+        with conn:
+            with conn.cursor() as cur:
+                _ensure_auth_schema(cur)
+                user, _ = _get_session_user(cur, request)
+                cur.execute(
+                    """
+                    DELETE FROM user_sessions
+                    WHERE user_id = %s AND token_hash LIKE %s;
+                    """,
+                    (user["id"], f"{session_id}%"),
+                )
+                if cur.rowcount == 0:
+                    raise HTTPException(status_code=404, detail="Session not found.")
+                _log_auth_event(cur, user["username"], "session_revoked", client_ip, f"Revoked {session_id}")
+                return {"status": "revoked"}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Session revocation failed")
+        raise HTTPException(status_code=503, detail=f"Auth database error: {exc}") from exc
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+@app.post("/api/auth/logout-all")
+def auth_logout_all(request: FastAPIRequest, response: Response):
+    client_ip = request.client.host if request.client else None
+    conn = None
+    try:
+        conn = connect()
+        with conn:
+            with conn.cursor() as cur:
+                _ensure_auth_schema(cur)
+                user, _ = _get_session_user(cur, request)
+                cur.execute("DELETE FROM user_sessions WHERE user_id = %s;", (user["id"],))
+                revoked = cur.rowcount
+                _log_auth_event(cur, user["username"], "logout_all", client_ip, f"Revoked {revoked} session(s)")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Logout-all failed")
+        raise HTTPException(status_code=503, detail=f"Auth database error: {exc}") from exc
+    finally:
+        if conn is not None:
+            conn.close()
+    response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+    return {"status": "logged_out_all", "revoked_sessions": revoked}
+
+
+@app.post("/api/auth/forgot-password")
+def auth_forgot_password(payload: ForgotPasswordRequest, request: FastAPIRequest):
+    username = payload.username.strip()
+    client_ip = request.client.host if request.client else None
+    dev_token = None
+    conn = None
+    try:
+        conn = connect()
+        with conn:
+            with conn.cursor() as cur:
+                _ensure_auth_schema(cur)
+                cur.execute(
+                    "SELECT id, username FROM users WHERE LOWER(username) = LOWER(%s) AND is_active = TRUE;",
+                    (username,),
+                )
+                row = cur.fetchone()
+                if row:
+                    raw_token = secrets.token_urlsafe(24)
+                    token_hash = _hash_session_token(raw_token)
+                    expires_at = datetime.now(timezone.utc) + timedelta(minutes=15)
+                    cur.execute(
+                        """
+                        INSERT INTO password_reset_tokens (token_hash, user_id, expires_at)
+                        VALUES (%s, %s, %s);
+                        """,
+                        (token_hash, row[0], expires_at),
+                    )
+                    _log_auth_event(cur, row[1], "password_reset_requested", client_ip, "Reset token created (15m)")
+                    logger.info("Password reset token generated for %s: %s", row[1], raw_token)
+                    dev_token = raw_token
+                else:
+                    _log_auth_event(cur, username, "password_reset_unknown", client_ip, "Unknown account")
+    except Exception as exc:
+        logger.exception("Forgot password failed")
+        raise HTTPException(status_code=503, detail=f"Auth database error: {exc}") from exc
+    finally:
+        if conn is not None:
+            conn.close()
+
+    resp = {
+        "message": "If this account exists, a password reset token has been generated (valid for 15 minutes)."
+    }
+    if dev_token and os.environ.get("PGHOST", "localhost") in {"localhost", "127.0.0.1"}:
+        resp["dev_reset_token"] = dev_token
+    return resp
+
+
+@app.post("/api/auth/reset-password")
+def auth_reset_password(payload: ResetPasswordRequest, request: FastAPIRequest):
+    client_ip = request.client.host if request.client else None
+    token_hash = _hash_session_token(payload.token.strip())
+    conn = None
+    try:
+        conn = connect()
+        with conn:
+            with conn.cursor() as cur:
+                _ensure_auth_schema(cur)
+                cur.execute(
+                    """
+                    SELECT t.user_id, u.username
+                    FROM password_reset_tokens t
+                    JOIN users u ON u.id = t.user_id
+                    WHERE t.token_hash = %s
+                      AND t.used_at IS NULL
+                      AND t.expires_at > NOW()
+                      AND u.is_active = TRUE;
+                    """,
+                    (token_hash,),
+                )
+                row = cur.fetchone()
+                if not row:
+                    _log_auth_event(cur, None, "password_reset_invalid", client_ip, "Invalid or expired reset token")
+                    raise HTTPException(status_code=400, detail="Invalid or expired reset token.")
+                new_hash = _hash_scrypt_password(payload.new_password)
+                cur.execute("UPDATE users SET password_hash = %s WHERE id = %s;", (new_hash, row[0]))
+                cur.execute("UPDATE password_reset_tokens SET used_at = NOW() WHERE token_hash = %s;", (token_hash,))
+                cur.execute("DELETE FROM user_sessions WHERE user_id = %s;", (row[0],))
+                _log_auth_event(cur, row[1], "password_reset_completed", client_ip, "Password reset; all sessions revoked")
+                return {"status": "password_reset"}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Reset password failed")
+        raise HTTPException(status_code=503, detail=f"Auth database error: {exc}") from exc
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+@app.get("/api/auth/audit-log")
+def auth_audit_log(request: FastAPIRequest, limit: int = Query(default=30, ge=1, le=200)):
+    conn = None
+    try:
+        conn = connect()
+        with conn:
+            with conn.cursor() as cur:
+                _ensure_auth_schema(cur)
+                user, _ = _get_session_user(cur, request)
+                if user["role"] == "admin":
+                    cur.execute(
+                        """
+                        SELECT id, event_time, username, event_type, client_ip, detail
+                        FROM auth_audit_log
+                        ORDER BY event_time DESC
+                        LIMIT %s;
+                        """,
+                        (limit,),
+                    )
+                else:
+                    cur.execute(
+                        """
+                        SELECT id, event_time, username, event_type, client_ip, detail
+                        FROM auth_audit_log
+                        WHERE username = %s
+                        ORDER BY event_time DESC
+                        LIMIT %s;
+                        """,
+                        (user["username"], limit),
+                    )
+                events = [
+                    {
+                        "id": r[0],
+                        "event_time": r[1].isoformat() if r[1] else None,
+                        "username": r[2],
+                        "event_type": r[3],
+                        "client_ip": r[4],
+                        "detail": r[5],
+                    }
+                    for r in cur.fetchall()
+                ]
+                return {"events": events}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Audit log fetch failed")
+        raise HTTPException(status_code=503, detail=f"Auth database error: {exc}") from exc
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+@app.get("/api/admin/users")
+def admin_list_users(request: FastAPIRequest):
+    conn = None
+    try:
+        conn = connect()
+        with conn:
+            with conn.cursor() as cur:
+                _ensure_auth_schema(cur)
+                user, _ = _get_session_user(cur, request)
+                if user["role"] != "admin":
+                    raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Admin access required.")
+                cur.execute(
+                    """
+                    SELECT id, username, full_name, email, role, is_active, created_at, last_login_at
+                    FROM users
+                    ORDER BY id ASC;
+                    """
+                )
+                users = [
+                    {
+                        "id": r[0],
+                        "username": r[1],
+                        "full_name": r[2],
+                        "email": r[3],
+                        "role": r[4],
+                        "is_active": r[5],
+                        "created_at": r[6].isoformat() if r[6] else None,
+                        "last_login_at": r[7].isoformat() if r[7] else None,
+                    }
+                    for r in cur.fetchall()
+                ]
+                return {"users": users}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Admin list users failed")
+        raise HTTPException(status_code=503, detail=f"Auth database error: {exc}") from exc
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+@app.patch("/api/admin/users/{target_user_id}")
+def admin_update_user(target_user_id: int, payload: AdminUserUpdateRequest, request: FastAPIRequest):
+    client_ip = request.client.host if request.client else None
+    conn = None
+    try:
+        conn = connect()
+        with conn:
+            with conn.cursor() as cur:
+                _ensure_auth_schema(cur)
+                actor, _ = _get_session_user(cur, request)
+                if actor["role"] != "admin":
+                    raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Admin access required.")
+                if target_user_id == actor["id"] and payload.is_active is False:
+                    raise HTTPException(status_code=400, detail="You cannot deactivate your own account.")
+                if target_user_id == actor["id"] and payload.role is not None and payload.role != "admin":
+                    raise HTTPException(status_code=400, detail="You cannot remove your own admin role.")
+                cur.execute(
+                    "SELECT username, role, is_active FROM users WHERE id = %s;",
+                    (target_user_id,),
+                )
+                existing = cur.fetchone()
+                if not existing:
+                    raise HTTPException(status_code=404, detail="User not found.")
+                new_role = payload.role if payload.role is not None else existing[1]
+                new_active = payload.is_active if payload.is_active is not None else existing[2]
+                cur.execute(
+                    """
+                    UPDATE users
+                    SET role = %s, is_active = %s
+                    WHERE id = %s
+                    RETURNING id, username, full_name, email, role, is_active, created_at, last_login_at;
+                    """,
+                    (new_role, new_active, target_user_id),
+                )
+                r = cur.fetchone()
+                if not new_active:
+                    cur.execute("DELETE FROM user_sessions WHERE user_id = %s;", (target_user_id,))
+                _log_auth_event(
+                    cur,
+                    existing[0],
+                    "admin_user_updated",
+                    client_ip,
+                    f"By {actor['username']}: role={new_role}, active={new_active}",
+                )
+                return {
+                    "user": {
+                        "id": r[0],
+                        "username": r[1],
+                        "full_name": r[2],
+                        "email": r[3],
+                        "role": r[4],
+                        "is_active": r[5],
+                        "created_at": r[6].isoformat() if r[6] else None,
+                        "last_login_at": r[7].isoformat() if r[7] else None,
+                    }
+                }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Admin update user failed")
+        raise HTTPException(status_code=503, detail=f"Auth database error: {exc}") from exc
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+@app.post("/api/auth/register", status_code=status.HTTP_201_CREATED)
+def auth_register(payload: RegisterRequest, request: FastAPIRequest, response: Response):
+    username = payload.username.strip().lower()
+    full_name = payload.full_name.strip()
+    client_ip = request.client.host if request.client else None
+    user_agent = request.headers.get("user-agent", "")[:500]
+    password_hash = _hash_scrypt_password(payload.password)
+    conn = None
+    try:
+        conn = connect()
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT 1 FROM users WHERE LOWER(username) = %s;", (username,))
+                if cur.fetchone():
+                    _log_auth_event(cur, username, "register_conflict", client_ip, "Username already exists")
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="Username already exists.",
+                    )
+                cur.execute(
+                    """
+                    INSERT INTO users (username, full_name, role, password_hash, is_active, created_at, last_login_at)
+                    VALUES (%s, %s, 'viewer', %s, TRUE, NOW(), NOW())
+                    RETURNING id, username, full_name, role;
+                    """,
+                    (username, full_name, password_hash),
+                )
+                user_id, db_username, db_full_name, role = cur.fetchone()
+                token = secrets.token_urlsafe(32)
+                token_hash = _hash_session_token(token)
+                expires_at = datetime.now(timezone.utc) + timedelta(hours=SESSION_TTL_HOURS)
+                cur.execute(
+                    """
+                    INSERT INTO user_sessions (token_hash, user_id, created_at, expires_at, last_seen_at, user_agent)
+                    VALUES (%s, %s, NOW(), %s, NOW(), %s);
+                    """,
+                    (token_hash, user_id, expires_at, user_agent),
+                )
+                _log_auth_event(cur, db_username, "register_success", client_ip, "Account created")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Auth registration failed")
+        raise HTTPException(status_code=503, detail=f"Auth database error: {exc}") from exc
+    finally:
+        if conn is not None:
+            conn.close()
+
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=token,
+        httponly=True,
+        samesite="lax",
+        max_age=SESSION_TTL_HOURS * 3600,
+        path="/",
+    )
+    return {
+        "user": {
+            "id": user_id,
+            "username": db_username,
+            "full_name": db_full_name,
+            "role": role,
+        }
+    }
+
+
+@app.get("/api/auth/config")
+def auth_config():
+    return {
+        "google_client_id": os.environ.get("GOOGLE_CLIENT_ID", "").strip(),
+    }
+
+
+@app.post("/api/auth/google")
+def auth_google(payload: GoogleAuthRequest, request: FastAPIRequest, response: Response):
+    google_client_id = os.environ.get("GOOGLE_CLIENT_ID", "").strip()
+    if not google_client_id:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Google Sign-In is not configured yet. Set GOOGLE_CLIENT_ID in .env and restart the API.",
+        )
+    client_ip = request.client.host if request.client else None
+    user_agent = request.headers.get("user-agent", "")[:500]
+    try:
+        tokeninfo_url = f"https://oauth2.googleapis.com/tokeninfo?{urlencode({'id_token': payload.credential})}"
+        with urlopen(tokeninfo_url, timeout=10) as resp:
+            info = json.loads(resp.read().decode("utf-8"))
+    except (HTTPError, URLError, ValueError) as exc:
+        logger.warning("Google token verification failed: %s", exc)
+        raise HTTPException(status_code=401, detail="Invalid Google credential.") from exc
+
+    if info.get("aud") != google_client_id or str(info.get("email_verified")).lower() != "true":
+        raise HTTPException(status_code=401, detail="Google token audience or email verification failed.")
+
+    google_sub = str(info.get("sub") or "").strip()
+    email = str(info.get("email") or "").strip().lower()
+    full_name = str(info.get("name") or email.split("@")[0] or "Google User").strip()[:120]
+    if not google_sub or not email:
+        raise HTTPException(status_code=401, detail="Incomplete Google account profile.")
+
+    conn = None
+    try:
+        conn = connect()
+        with conn:
+            with conn.cursor() as cur:
+                _ensure_auth_schema(cur)
+                cur.execute(
+                    """
+                    SELECT id, username, full_name, email, role, is_active
+                    FROM users
+                    WHERE google_sub = %s OR LOWER(email) = %s
+                    ORDER BY (google_sub = %s) DESC
+                    LIMIT 1;
+                    """,
+                    (google_sub, email, google_sub),
+                )
+                row = cur.fetchone()
+                if row:
+                    if not row[5]:
+                        _log_auth_event(cur, row[1], "login_google_blocked", client_ip, "Account disabled")
+                        raise HTTPException(status_code=403, detail="Account is disabled.")
+                    user_id, db_username, db_full_name, db_email, role, _ = row
+                    cur.execute(
+                        "UPDATE users SET google_sub = %s, email = COALESCE(email, %s), last_login_at = NOW() WHERE id = %s;",
+                        (google_sub, email, user_id),
+                    )
+                    db_email = db_email or email
+                else:
+                    base_username = re.sub(r"[^a-z0-9_-]", "", email.split("@")[0].lower())[:30] or "googleuser"
+                    candidate = base_username
+                    suffix = 1
+                    while True:
+                        cur.execute("SELECT 1 FROM users WHERE LOWER(username) = %s;", (candidate,))
+                        if not cur.fetchone():
+                            break
+                        suffix += 1
+                        candidate = f"{base_username}{suffix}"
+                    unusable_hash = _hash_scrypt_password(secrets.token_urlsafe(32))
+                    cur.execute(
+                        """
+                        INSERT INTO users (username, full_name, email, google_sub, role, password_hash, is_active, created_at, last_login_at)
+                        VALUES (%s, %s, %s, %s, 'viewer', %s, TRUE, NOW(), NOW())
+                        RETURNING id, username, full_name, email, role;
+                        """,
+                        (candidate, full_name, email, google_sub, unusable_hash),
+                    )
+                    user_id, db_username, db_full_name, db_email, role = cur.fetchone()
+
+                token = secrets.token_urlsafe(32)
+                token_hash = _hash_session_token(token)
+                expires_at = datetime.now(timezone.utc) + timedelta(hours=SESSION_TTL_HOURS)
+                cur.execute(
+                    """
+                    INSERT INTO user_sessions (token_hash, user_id, created_at, expires_at, last_seen_at, user_agent)
+                    VALUES (%s, %s, NOW(), %s, NOW(), %s);
+                    """,
+                    (token_hash, user_id, expires_at, user_agent),
+                )
+                _log_auth_event(cur, db_username, "login_google_success", client_ip, f"Google account {email}")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Google auth failed")
+        raise HTTPException(status_code=503, detail=f"Auth database error: {exc}") from exc
+    finally:
+        if conn is not None:
+            conn.close()
+
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=token,
+        httponly=True,
+        samesite="lax",
+        max_age=SESSION_TTL_HOURS * 3600,
+        path="/",
+    )
+    return {
+        "user": {
+            "id": user_id,
+            "username": db_username,
+            "full_name": db_full_name,
+            "email": db_email,
+            "role": role,
+        }
+    }
+
+
+@app.post("/api/auth/logout")
+def auth_logout(request: FastAPIRequest, response: Response):
+    token = request.cookies.get(SESSION_COOKIE_NAME)
+    client_ip = request.client.host if request.client else None
+    if token:
+        token_hash = _hash_session_token(token)
+        conn = None
+        try:
+            conn = connect()
+            with conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        DELETE FROM user_sessions
+                        WHERE token_hash = %s
+                        RETURNING user_id;
+                        """,
+                        (token_hash,),
+                    )
+                    deleted = cur.fetchone()
+                    username = None
+                    if deleted:
+                        cur.execute("SELECT username FROM users WHERE id = %s;", (deleted[0],))
+                        user_row = cur.fetchone()
+                        username = user_row[0] if user_row else None
+                    _log_auth_event(cur, username, "logout", client_ip, "Session closed")
+        except Exception:
+            logger.exception("Auth logout error")
+        finally:
+            if conn is not None:
+                conn.close()
+    response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+    return {"status": "logged_out"}
+
+
 @app.get("/api/health")
 def health():
     try:
@@ -428,7 +1427,8 @@ def dashboard_data():
                     cursor,
                     """
                     SELECT observed_at, temperature_c, wind_speed_kmh, wind_gusts_kmh,
-                           wave_height_m, wave_period_s, conditions
+                           wind_dir_deg, wave_height_m, wave_dir_deg, wave_period_s,
+                           conditions
                     FROM weather_observations
                     ORDER BY observed_at DESC
                     LIMIT 168;
@@ -614,8 +1614,6 @@ def airflow_task_logs(
         _raise_airflow_unavailable(exc)
 
     try:
-        import json
-
         payload = json.loads(response_body)
     except ValueError:
         payload = {"content": response_body}
@@ -666,6 +1664,8 @@ def _run_pipeline_step(job_id, step_name, script_name, partition):
             cwd=str(PIPELINE_PROJECT_DIR),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=PIPELINE_JOB_TIMEOUT_SECONDS,
             check=False,
         )
@@ -816,6 +1816,10 @@ def _start_pipeline_job(mode, request):
                     detail="Another pipeline operation is already running.",
                 )
         job_id = uuid.uuid4().hex
+        if len(_pipeline_jobs) >= 50:
+            for old_id in list(_pipeline_jobs):
+                if old_id != _active_pipeline_job_id and len(_pipeline_jobs) >= 50:
+                    del _pipeline_jobs[old_id]
         _pipeline_jobs[job_id] = {
             "job_id": job_id,
             "operation": mode,

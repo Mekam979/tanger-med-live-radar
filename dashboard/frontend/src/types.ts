@@ -25,7 +25,9 @@ export interface WeatherObservation {
   temperature_c: number | null;
   wind_speed_kmh: number | null;
   wind_gusts_kmh: number | null;
+  wind_dir_deg?: number | null;
   wave_height_m: number | null;
+  wave_dir_deg?: number | null;
   wave_period_s: number | null;
   conditions: string | null;
 }
