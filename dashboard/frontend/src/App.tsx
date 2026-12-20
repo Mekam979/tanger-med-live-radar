@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   CircleMarker,
   MapContainer,
@@ -100,6 +100,62 @@ function formatNumber(value: number | null | undefined, digits = 1): string {
         maximumFractionDigits: digits,
         minimumFractionDigits: digits,
       });
+}
+
+function ShipLoader({
+  label,
+  size = "md",
+}: {
+  label?: string;
+  size?: "sm" | "md" | "lg";
+}) {
+  return (
+    <div
+      className={`ship-loader ship-loader--${size}`}
+      role="status"
+      aria-live="polite"
+      aria-label={label ?? "Loading"}
+    >
+      <div className="ship-loader__scene" aria-hidden="true">
+        <div className="ship-loader__radar-ring" />
+        <div className="ship-loader__vessel">
+          <svg viewBox="0 0 120 56" fill="none" xmlns="http://www.w3.org/2000/svg">
+            {/* Funnel + smoke */}
+            <path className="ship-loader__smoke ship-loader__smoke--1" d="M40 16 C36 12, 34 8, 28 7" stroke="#94a3b8" strokeWidth="2.4" strokeLinecap="round" />
+            <path className="ship-loader__smoke ship-loader__smoke--2" d="M42 13 C39 9, 37 6, 33 4" stroke="#94a3b8" strokeWidth="2" strokeLinecap="round" />
+            <rect x="37" y="16" width="8" height="10" rx="1.5" fill="#475569" />
+            <rect x="37" y="19" width="8" height="2.5" fill="#38bdf8" />
+            {/* Bridge / superstructure */}
+            <path d="M24 34 L24 23 L48 23 L52 29 L52 34 Z" fill="currentColor" opacity="0.92" />
+            <rect x="28" y="26" width="4" height="3" rx="0.6" fill="#38bdf8" />
+            <rect x="34" y="26" width="4" height="3" rx="0.6" fill="#38bdf8" />
+            <rect x="40" y="26" width="4" height="3" rx="0.6" fill="#38bdf8" />
+            {/* Containers */}
+            <rect x="55" y="27" width="12" height="7" rx="1" fill="#38bdf8" />
+            <rect x="69" y="27" width="12" height="7" rx="1" fill="#37d6a1" />
+            <rect x="83" y="27" width="11" height="7" rx="1" fill="#ffb84d" />
+            <rect x="59" y="20" width="11" height="6.5" rx="1" fill="#ff6d79" />
+            <rect x="72" y="20" width="11" height="6.5" rx="1" fill="#56a8ff" />
+            {/* Hull */}
+            <path d="M12 34 L106 34 L112 36 L102 47 L20 47 L14 39 Z" fill="currentColor" />
+            <path d="M18 42 L106 42 L102 47 L20 47 Z" fill="#0ea5e9" opacity="0.85" />
+            {/* Mast / radar antenna */}
+            <line x1="30" y1="23" x2="30" y2="12" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+            <line x1="25" y1="15" x2="35" y2="15" stroke="#38bdf8" strokeWidth="1.8" strokeLinecap="round" />
+          </svg>
+        </div>
+        <div className="ship-loader__waves">
+          <svg className="ship-loader__wave ship-loader__wave--back" viewBox="0 0 240 20" preserveAspectRatio="none">
+            <path d="M0 10 Q15 2 30 10 T60 10 T90 10 T120 10 T150 10 T180 10 T210 10 T240 10 V20 H0 Z" fill="#0ea5e9" fillOpacity="0.28" />
+          </svg>
+          <svg className="ship-loader__wave ship-loader__wave--front" viewBox="0 0 240 20" preserveAspectRatio="none">
+            <path d="M0 12 Q15 4 30 12 T60 12 T90 12 T120 12 T150 12 T180 12 T210 12 T240 12 V20 H0 Z" fill="#38bdf8" fillOpacity="0.55" />
+          </svg>
+        </div>
+      </div>
+      {label && <span className="ship-loader__label">{label}</span>}
+    </div>
+  );
 }
 
 function formatTime(value: string | null | undefined): string {
@@ -1074,7 +1130,7 @@ function PipelineMetricsPanel() {
           ) : (
             <div className="pipeline-metrics-empty" role="status">
               {loading
-                ? "Chargement des métriques…"
+                ? <ShipLoader size="sm" label="Chargement des métriques…" />
                 : initialized
                   ? "Aucune exécution enregistrée."
                   : "Les métriques apparaîtront après la première validation."}
@@ -1271,7 +1327,7 @@ function AirflowLogsPanel() {
           <small>Start the Airflow webserver and check AIRFLOW_API_URL and API credentials.</small>
         </div>
       ) : loadingRuns && !runs.length ? (
-        <div className="airflow-message">Connecting to Airflow…</div>
+        <div className="airflow-message"><ShipLoader size="sm" label="Connecting to Airflow…" /></div>
       ) : !runs.length ? (
         <div className="airflow-message">Aucune exécution trouvée pour tanger_med_pipeline.</div>
       ) : (
@@ -1306,7 +1362,7 @@ function AirflowLogsPanel() {
               {tasksError ? (
                 <p className="airflow-inline-error">{tasksError}</p>
               ) : loadingTasks && !tasks.length ? (
-                <p className="muted-copy">Chargement des tâches…</p>
+                <ShipLoader size="sm" label="Chargement des tâches…" />
               ) : !tasks.length ? (
                 <p className="muted-copy">Aucune tâche dans cette exécution.</p>
               ) : (
@@ -1336,7 +1392,7 @@ function AirflowLogsPanel() {
               {logError ? (
                 <div className="airflow-log-empty">{logError}</div>
               ) : loadingLog && !taskLog ? (
-                <div className="airflow-log-empty">Chargement du journal…</div>
+                <div className="airflow-log-empty"><ShipLoader size="sm" label="Chargement du journal…" /></div>
               ) : taskLog?.content ? (
                 <>
                   {taskLog.truncated && (
@@ -1569,7 +1625,7 @@ function PipelineStudio() {
 
       {error && <div className="operation-message operation-message--error" role="alert">{error}</div>}
       {loading && !spec ? (
-        <div className="airflow-message">Chargement du Studio…</div>
+        <div className="airflow-message"><ShipLoader size="sm" label="Chargement du Studio…" /></div>
       ) : spec && (
         <>
           <div className="pipeline-studio-toolbar">
@@ -2354,6 +2410,8 @@ export default function App() {
   const [authChecking, setAuthChecking] = useState(true);
   const [authUser, setAuthUser] = useState<AuthUser | null>(null);
   const [authMode, setAuthMode] = useState<"login" | "register" | "forgot">("login");
+  const [googleClientId, setGoogleClientId] = useState("");
+  const googleButtonRef = useRef<HTMLDivElement | null>(null);
   const [loginUsername, setLoginUsername] = useState("");
   const [loginFullName, setLoginFullName] = useState("");
   const [loginPassword, setLoginPassword] = useState("");
@@ -2389,6 +2447,13 @@ export default function App() {
 
   useEffect(() => {
     let active = true;
+    fetch("/api/auth/config", { credentials: "same-origin" })
+      .then(async (response) => {
+        if (!active || !response.ok) return;
+        const payload = (await response.json()) as { google_client_id?: string };
+        setGoogleClientId(payload.google_client_id ?? "");
+      })
+      .catch(() => null);
     fetch("/api/auth/me", { credentials: "same-origin" })
       .then(async (response) => {
         if (!active) return;
@@ -2531,6 +2596,71 @@ export default function App() {
     }
   };
 
+  const handleGoogleCredential = useCallback(
+    async (credential: string) => {
+      setLoginBusy(true);
+      setLoginError(null);
+      try {
+        const response = await fetch("/api/auth/google", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          credentials: "same-origin",
+          body: JSON.stringify({ credential }),
+        });
+        const body = await response.json().catch(() => null);
+        if (!response.ok) {
+          throw new Error(body?.detail ?? t.auth.invalidCredentials);
+        }
+        setAuthUser(body.user as AuthUser);
+      } catch (reason) {
+        setLoginError(reason instanceof Error ? reason.message : t.auth.invalidCredentials);
+      } finally {
+        setLoginBusy(false);
+      }
+    },
+    [t.auth.invalidCredentials],
+  );
+
+  useEffect(() => {
+    if (authChecking || authUser || authMode === "forgot" || !googleClientId || !googleButtonRef.current) return;
+    const renderButton = () => {
+      const gsi = (
+        window as unknown as {
+          google?: {
+            accounts?: {
+              id?: {
+                initialize: (cfg: { client_id: string; callback: (r: { credential: string }) => void }) => void;
+                renderButton: (el: HTMLElement, opts: Record<string, unknown>) => void;
+              };
+            };
+          };
+        }
+      ).google?.accounts?.id;
+      if (!gsi || !googleButtonRef.current) return false;
+      googleButtonRef.current.innerHTML = "";
+      gsi.initialize({
+        client_id: googleClientId,
+        callback: (res) => {
+          if (res.credential) void handleGoogleCredential(res.credential);
+        },
+      });
+      gsi.renderButton(googleButtonRef.current, {
+        theme: theme === "dark" ? "filled_black" : "outline",
+        size: "large",
+        width: 380,
+        text: "continue_with",
+        shape: "rectangular",
+        locale,
+      });
+      return true;
+    };
+    if (renderButton()) return;
+    const timer = window.setInterval(() => {
+      if (renderButton()) window.clearInterval(timer);
+    }, 250);
+    return () => window.clearInterval(timer);
+  }, [authChecking, authMode, authUser, googleClientId, handleGoogleCredential, locale, theme]);
+
   const handleLogout = async () => {
     await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" }).catch(() => null);
     setAuthUser(null);
@@ -2564,7 +2694,7 @@ export default function App() {
   if (authChecking) {
     return (
       <div className="auth-shell">
-        <div className="loading-panel">…</div>
+        <ShipLoader size="lg" label="Tanger Med Live Radar…" />
       </div>
     );
   }
@@ -2776,6 +2906,41 @@ export default function App() {
                         : t.auth.signIn}
                   </button>
                 </form>
+                <div className="auth-divider">
+                  <span>{t.auth.orContinueWith}</span>
+                </div>
+                {googleClientId ? (
+                  <div className="google-gsi-wrap" ref={googleButtonRef} />
+                ) : (
+                  <button
+                    type="button"
+                    className="google-auth-button"
+                    onClick={() => {
+                      setAuthNotice(null);
+                      setLoginError(t.auth.googleNotConfigured);
+                    }}
+                  >
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                      <path
+                        fill="#4285F4"
+                        d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"
+                      />
+                      <path
+                        fill="#34A853"
+                        d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"
+                      />
+                      <path
+                        fill="#FBBC05"
+                        d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l3.66-2.84z"
+                      />
+                      <path
+                        fill="#EA4335"
+                        d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"
+                      />
+                    </svg>
+                    <span>{t.auth.continueWithGoogle}</span>
+                  </button>
+                )}
                 <div className="auth-switch">
                   <span>{isRegister ? t.auth.haveAccount : t.auth.noAccount}</span>
                   <button
@@ -2792,11 +2957,6 @@ export default function App() {
                 </div>
               </>
             )}
-          </div>
-
-          <div className="auth-split__footer">
-            <span>Tanger Med Live Radar</span>
-            <span>AIS · Open-Meteo · PostgreSQL</span>
           </div>
         </section>
 
@@ -3066,7 +3226,9 @@ export default function App() {
               )}
 
               {loading && !data ? (
-                <div className="loading-panel">Connecting to the radar data service…</div>
+                <div className="loading-panel">
+                  <ShipLoader size="md" label="Connecting to the radar data service…" />
+                </div>
               ) : dashboardTab === "overview" ? (
                 <div className="tab-content-stack">
                   <section className="metrics-grid" aria-label="Vessel and weather summary">

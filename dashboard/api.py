@@ -24,6 +24,13 @@ import psycopg2
 from fastapi import FastAPI, HTTPException, Query, Request as FastAPIRequest, Response, status
 from pydantic import BaseModel, Field, StrictInt
 
+try:
+    from dotenv import load_dotenv
+
+    load_dotenv(Path(__file__).resolve().parents[1] / ".env", override=False)
+except ImportError:
+    pass
+
 from consumer.db_config import connect
 from consumer.pipeline_catalog import (
     PIPELINE_CATALOG,
