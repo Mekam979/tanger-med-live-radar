@@ -3423,14 +3423,14 @@ body {
   flex: 0 0 auto;
 }
 
-/* === Animated Ship (Navire) Loader === */
+/* === Minimalist Ship (Navire) Loader === */
 .ship-loader {
   display: inline-flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 10px;
-  color: var(--text);
+  gap: 8px;
+  color: var(--muted-light);
 }
 
 .ship-loader__scene {
@@ -3438,100 +3438,46 @@ body {
   display: flex;
   flex-direction: column;
   align-items: center;
-  justify-content: flex-end;
-  width: 140px;
-  height: 74px;
+  justify-content: center;
+  width: 48px;
+  height: 44px;
   overflow: hidden;
-  border-radius: 12px;
 }
 
 .ship-loader--sm .ship-loader__scene {
-  width: 96px;
-  height: 50px;
+  width: 30px;
+  height: 28px;
 }
 
 .ship-loader--lg .ship-loader__scene {
-  width: 180px;
-  height: 96px;
-}
-
-.ship-loader__radar-ring {
-  position: absolute;
-  bottom: 10px;
-  left: 50%;
-  width: 24px;
-  height: 24px;
-  border: 1.5px solid #38bdf8;
-  border-radius: 50%;
-  opacity: 0;
-  transform: translateX(-50%);
-  animation: ship-radar-pulse 2.2s ease-out infinite;
+  width: 60px;
+  height: 54px;
 }
 
 .ship-loader__vessel {
-  position: relative;
-  z-index: 2;
-  width: 112px;
-  margin-bottom: -6px;
-  transform-origin: 50% 75%;
-  animation: ship-bob 2.2s ease-in-out infinite;
+  width: 38px;
+  height: 38px;
+  transform-origin: 50% 80%;
+  animation: ship-bob 1.8s ease-in-out infinite;
 }
 
 .ship-loader--sm .ship-loader__vessel {
-  width: 78px;
-  margin-bottom: -5px;
+  width: 24px;
+  height: 24px;
 }
 
 .ship-loader--lg .ship-loader__vessel {
-  width: 144px;
-  margin-bottom: -8px;
-}
-
-.ship-loader__vessel svg {
-  display: block;
-  width: 100%;
-  height: auto;
-}
-
-.ship-loader__smoke {
-  opacity: 0;
-  animation: ship-smoke 2.2s ease-out infinite;
-}
-
-.ship-loader__smoke--2 {
-  animation-delay: 0.55s;
-}
-
-.ship-loader__waves {
-  position: relative;
-  z-index: 3;
-  width: 100%;
-  height: 18px;
-  overflow: hidden;
-}
-
-.ship-loader--sm .ship-loader__waves {
-  height: 12px;
-}
-
-.ship-loader--lg .ship-loader__waves {
-  height: 22px;
+  width: 48px;
+  height: 48px;
 }
 
 .ship-loader__wave {
   position: absolute;
-  bottom: 0;
+  bottom: 2px;
   left: 0;
   width: 200%;
-  height: 100%;
-}
-
-.ship-loader__wave--back {
-  animation: ship-wave-scroll 3.8s linear infinite reverse;
-}
-
-.ship-loader__wave--front {
-  animation: ship-wave-scroll 2.4s linear infinite;
+  height: 8px;
+  animation: ship-wave-scroll 1.6s linear infinite;
 }
 
 .ship-loader__label {
@@ -3551,10 +3497,10 @@ body {
 
 @keyframes ship-bob {
   0%, 100% {
-    transform: translateY(0px) rotate(-1.6deg);
+    transform: translateY(0px) rotate(-5deg);
   }
   50% {
-    transform: translateY(-5px) rotate(1.8deg);
+    transform: translateY(-2.5px) rotate(5deg);
   }
 }
 
@@ -3564,32 +3510,5 @@ body {
   }
   to {
     transform: translateX(-50%);
-  }
-}
-
-@keyframes ship-smoke {
-  0% {
-    opacity: 0;
-    transform: translate(0, 2px);
-  }
-  30% {
-    opacity: 0.6;
-  }
-  100% {
-    opacity: 0;
-    transform: translate(-10px, -6px);
-  }
-}
-
-@keyframes ship-radar-pulse {
-  0% {
-    width: 24px;
-    height: 24px;
-    opacity: 0.5;
-  }
-  100% {
-    width: 140px;
-    height: 140px;
-    opacity: 0;
   }
 }

@@ -117,41 +117,31 @@ function ShipLoader({
       aria-label={label ?? "Loading"}
     >
       <div className="ship-loader__scene" aria-hidden="true">
-        <div className="ship-loader__radar-ring" />
-        <div className="ship-loader__vessel">
-          <svg viewBox="0 0 120 56" fill="none" xmlns="http://www.w3.org/2000/svg">
-            {/* Funnel + smoke */}
-            <path className="ship-loader__smoke ship-loader__smoke--1" d="M40 16 C36 12, 34 8, 28 7" stroke="#94a3b8" strokeWidth="2.4" strokeLinecap="round" />
-            <path className="ship-loader__smoke ship-loader__smoke--2" d="M42 13 C39 9, 37 6, 33 4" stroke="#94a3b8" strokeWidth="2" strokeLinecap="round" />
-            <rect x="37" y="16" width="8" height="10" rx="1.5" fill="#475569" />
-            <rect x="37" y="19" width="8" height="2.5" fill="#38bdf8" />
-            {/* Bridge / superstructure */}
-            <path d="M24 34 L24 23 L48 23 L52 29 L52 34 Z" fill="currentColor" opacity="0.92" />
-            <rect x="28" y="26" width="4" height="3" rx="0.6" fill="#38bdf8" />
-            <rect x="34" y="26" width="4" height="3" rx="0.6" fill="#38bdf8" />
-            <rect x="40" y="26" width="4" height="3" rx="0.6" fill="#38bdf8" />
-            {/* Containers */}
-            <rect x="55" y="27" width="12" height="7" rx="1" fill="#38bdf8" />
-            <rect x="69" y="27" width="12" height="7" rx="1" fill="#37d6a1" />
-            <rect x="83" y="27" width="11" height="7" rx="1" fill="#ffb84d" />
-            <rect x="59" y="20" width="11" height="6.5" rx="1" fill="#ff6d79" />
-            <rect x="72" y="20" width="11" height="6.5" rx="1" fill="#56a8ff" />
-            {/* Hull */}
-            <path d="M12 34 L106 34 L112 36 L102 47 L20 47 L14 39 Z" fill="currentColor" />
-            <path d="M18 42 L106 42 L102 47 L20 47 Z" fill="#0ea5e9" opacity="0.85" />
-            {/* Mast / radar antenna */}
-            <line x1="30" y1="23" x2="30" y2="12" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
-            <line x1="25" y1="15" x2="35" y2="15" stroke="#38bdf8" strokeWidth="1.8" strokeLinecap="round" />
-          </svg>
-        </div>
-        <div className="ship-loader__waves">
-          <svg className="ship-loader__wave ship-loader__wave--back" viewBox="0 0 240 20" preserveAspectRatio="none">
-            <path d="M0 10 Q15 2 30 10 T60 10 T90 10 T120 10 T150 10 T180 10 T210 10 T240 10 V20 H0 Z" fill="#0ea5e9" fillOpacity="0.28" />
-          </svg>
-          <svg className="ship-loader__wave ship-loader__wave--front" viewBox="0 0 240 20" preserveAspectRatio="none">
-            <path d="M0 12 Q15 4 30 12 T60 12 T90 12 T120 12 T150 12 T180 12 T210 12 T240 12 V20 H0 Z" fill="#38bdf8" fillOpacity="0.55" />
-          </svg>
-        </div>
+        <svg
+          className="ship-loader__vessel"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.9"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        >
+          <path d="M12 2v3" />
+          <path d="M19 13V7a2 2 0 0 0-2-2H7a2 2 0 0 0-2 2v6" />
+          <path d="M19.38 20A11.6 11.6 0 0 0 21 14l-9-4-9 4c0 2.9.94 5.34 2.81 7.76" />
+          <path d="M12 10v4" />
+        </svg>
+        <svg
+          className="ship-loader__wave"
+          viewBox="0 0 48 8"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.9"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        >
+          <path d="M0 4c2-2 4-2 6 0s4 2 6 0 4-2 6 0 4 2 6 0 4-2 6 0 4 2 6 0 4-2 6 0 4 2 6 0" />
+        </svg>
       </div>
       {label && <span className="ship-loader__label">{label}</span>}
     </div>
