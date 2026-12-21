@@ -21,12 +21,11 @@ import time
 import urllib.request
 from datetime import datetime, timezone
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-try:
+if __package__:
+    from .db_config import connect
+else:
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     from db_config import connect
-except ImportError:
-    print("Module 'psycopg2' manquant. Lance : pip install psycopg2-binary")
-    sys.exit(1)
 
 ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 LAT, LON = 35.895, -5.502
@@ -71,9 +70,12 @@ def fetch_json(url, retries=3):
             with urllib.request.urlopen(req, timeout=20) as resp:
                 return json.load(resp)
         except Exception as e:
-            wait = 10 * (attempt + 1)
-            print(f"  tentative {attempt + 1}/{retries} echouee ({e}), nouvel essai dans {wait}s...")
-            time.sleep(wait)
+            if attempt < retries - 1:
+                wait = 10 * (attempt + 1)
+                print(f"  tentative {attempt + 1}/{retries} echouee ({e}), nouvel essai dans {wait}s...")
+                time.sleep(wait)
+            else:
+                print(f"  tentative {attempt + 1}/{retries} echouee ({e}).")
     return None
 
 
@@ -104,6 +106,9 @@ def main():
     fc = (forecast or {}).get("current", {})
     mc = (marine or {}).get("current", {})
     observed_at = fc.get("time") or mc.get("time")
+    if not observed_at:
+        print("ECHEC : horodatage 'current.time' absent des reponses Open-Meteo.")
+        sys.exit(1)
     conditions = assess(fc.get("wind_gusts_10m"), mc.get("wave_height"))
     row = (
         observed_at, fc.get("temperature_2m"), fc.get("wind_speed_10m"),
@@ -112,13 +117,15 @@ def main():
     )
 
     conn = connect()
-    with conn:
-        with conn.cursor() as cur:
-            cur.execute(CREATE_TABLE)
-            cur.execute(INSERT, row)
-            cur.execute("SELECT count(*) FROM weather_observations;")
-            total = cur.fetchone()[0]
-    conn.close()
+    try:
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute(CREATE_TABLE)
+                cur.execute(INSERT, row)
+                cur.execute("SELECT count(*) FROM weather_observations;")
+                total = cur.fetchone()[0]
+    finally:
+        conn.close()
 
     print("=" * 60)
     print(f"Observation : {observed_at} UTC")

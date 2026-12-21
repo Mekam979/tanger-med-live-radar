@@ -171,9 +171,11 @@ def main(partition=None):
                     continue
 
                 reasons = []
-                if event.get("id") in seen_ids:
-                    reasons.append("duplicate_id")
-                seen_ids.add(event.get("id"))
+                event_id = event.get("id")
+                if event_id is not None:
+                    if event_id in seen_ids:
+                        reasons.append("duplicate_id")
+                    seen_ids.add(event_id)
 
                 check_fields(event, contract["envelope"], "envelope", reasons)
                 if event.get("msg_type") == "PositionReport":
