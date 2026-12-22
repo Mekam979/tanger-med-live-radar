@@ -1,4 +1,4 @@
-# Tanger Med Live Radar - PostgreSQL + dashboard React/FastAPI
+# Tanger Med Live Radar - PostgreSQL + consumer AIS + dashboard React/FastAPI
 # Lancement complet : docker compose up --build -d   (a la racine du projet)
 # Arret     : docker compose stop    (jamais 'down -v' : ca effacerait les donnees)
 services:
@@ -18,6 +18,14 @@ services:
       interval: 5s
       timeout: 5s
       retries: 10
+
+  ais-consumer:
+    build:
+      context: .
+      dockerfile: consumer/Dockerfile
+    restart: unless-stopped
+    volumes:
+      - ./data:/app/data
 
   api:
     build:

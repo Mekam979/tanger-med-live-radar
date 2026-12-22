@@ -936,7 +936,7 @@ def auth_forgot_password(payload: ForgotPasswordRequest, request: FastAPIRequest
                         (token_hash, row[0], expires_at),
                     )
                     _log_auth_event(cur, row[1], "password_reset_requested", client_ip, "Reset token created (15m)")
-                    logger.info("Password reset token generated for %s: %s", row[1], raw_token)
+                    logger.info("Password reset requested for %s (token valid 15m)", row[1])
                     dev_token = raw_token
                 else:
                     _log_auth_event(cur, username, "password_reset_unknown", client_ip, "Unknown account")
