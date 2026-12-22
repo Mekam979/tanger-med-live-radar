@@ -98,7 +98,7 @@ L'interface a été refaite dans un style **`shadcn-admin`** épuré (mode **som
 - `auth_audit_log` (`id`, `event_time`, `username`, `event_type`, `client_ip`, `detail`)
 - `password_reset_tokens` (`token_hash`, `user_id`, `created_at`, `expires_at`, `used_at`)
 
-Les colonnes `users.email`, `users.google_sub` et la table `password_reset_tokens` sont créées automatiquement par `_ensure_auth_schema()` dans `dashboard/api.py`.
+Les tables `users`, `user_sessions`, `auth_audit_log` et `password_reset_tokens` (ainsi que les colonnes `users.email`, `users.google_sub` et l'index unique partiel `users_google_sub_idx`) sont créées automatiquement de manière idempotente par `_ensure_auth_schema()` dans `dashboard/api.py`.
 
 ### Principaux endpoints FastAPI
 | Domaine | Endpoints |
