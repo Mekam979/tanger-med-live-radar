@@ -67,9 +67,12 @@ def main(partition=None):
     try:
         conn = connect()
     except Exception as e:
-        print("Connexion PostgreSQL impossible. 'docker compose up -d' est-il lance ?")
-        print("Erreur :", e)
-        return
+        print(
+            "Connexion PostgreSQL impossible. 'docker compose up -d' est-il lance ?",
+            file=sys.stderr,
+        )
+        print("Erreur :", e, file=sys.stderr)
+        sys.exit(1)
     with conn:
         with conn.cursor() as cur:
             for name, sql in QUERIES:

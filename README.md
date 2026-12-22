@@ -112,7 +112,7 @@ Les colonnes `users.email`, `users.google_sub` et la table `password_reset_token
 | Pipeline & monitoring | `GET/PUT /api/pipeline/spec` · `POST /api/pipeline/rollback` · `GET /api/pipeline/catalog` · `GET /api/pipeline/history` · `GET /api/pipeline/metrics` · `GET /api/pipeline/quarantine-reasons` · `GET /api/pipeline/anomalies` · `GET /api/pipeline/alerts` · `POST /api/pipeline/backfill` · `POST /api/pipeline/idempotence` · `GET /api/pipeline/jobs/{job_id}` |
 | Airflow | `GET /api/airflow/runs` · `GET /api/airflow/runs/{dag_run_id}/tasks` · `GET /api/airflow/runs/{dag_run_id}/tasks/{task_id}/logs` |
 
-> **Sécurité :** Mots de passe hachés avec **`scrypt`** (`n=16384, r=8, p=1`), jetons de session stockés sous forme de hash **SHA-256**, cookie `radar_session` (`HttpOnly`, `SameSite=Lax`). En mode local (`PGHOST=localhost`), `/api/auth/forgot-password` renvoie `dev_reset_token` pour faciliter les tests sans SMTP.
+> **Sécurité :** Mots de passe hachés avec **`scrypt`** (`n=16384, r=8, p=1`), jetons de session et de réinitialisation stockés uniquement sous forme de hash **SHA-256**, cookie `radar_session` (`HttpOnly`, `SameSite=Lax`). Le jeton de réinitialisation n'est jamais écrit dans les logs. Aucun envoi SMTP n'est implémenté : en mode local uniquement (`PGHOST` = `localhost` ou `127.0.0.1`), `/api/auth/forgot-password` renvoie `dev_reset_token` pour les tests (limite locale, pas une fonctionnalité de production).
 
 ---
 
@@ -179,7 +179,7 @@ npm run dev -- --port 5173
 - **Documentation API (Swagger)** : `http://127.0.0.1:8000/docs`
 - **Build de production frontend** : `cd dashboard\frontend && npm run build`
 
-### Option Docker (base, API et dashboard)
+### Option Docker (base, collecte AIS, API et dashboard)
 
 ```bash
 docker compose up --build -d
@@ -187,10 +187,18 @@ docker compose up --build -d
 # Documentation API : http://localhost:8000/docs
 ```
 
+Cette commande démarre par défaut 4 services :
+- `warehouse` : PostgreSQL 16 (données persistées dans le volume `pgdata`).
+- `ais-consumer` : collecte AIS temps réel (Open Waters WebSocket) vers `./data/bronze/` (`restart: unless-stopped`), le même dossier que celui lu par l'API et le pipeline.
+- `api` : API FastAPI (`http://localhost:8000`).
+- `web` : dashboard React servi par Nginx (`http://localhost:8501`).
+
+Le traitement batch (`validate → record_metrics → load_silver → transform → gold`) et la collecte météo (`weather.py`) ne sont pas planifiés par ce `docker-compose.yml` : ils se lancent via le Compose Airflow séparé, manuellement ou depuis le bouton *Run backfill* du Pipeline Studio.
+
 Pour arrêter sans supprimer les données ni les volumes :
 
 ```powershell
-# Stack du dashboard, de l'API et de PostgreSQL
+# Stack du dashboard, de l'API, du consumer AIS et de PostgreSQL
 docker compose stop
 
 # Stack Airflow séparée (si elle a été démarrée)
@@ -307,6 +315,7 @@ Local d'abord. Cible cloud : **Neon** (PostgreSQL cloud gratuit, partagé entre 
 ## ⚠️ Limites connues
 
 - Open Waters anonyme : limites de connexions/débit de l'offre gratuite ; données AIS = bateaux émettant avec AIS actif, couverture terrestre uniquement.
+- Réinitialisation de mot de passe : aucun envoi SMTP n'est implémenté. Le jeton brut n'est jamais journalisé (seul son hash SHA-256 est stocké en base). Le champ `dev_reset_token` n'est renvoyé qu'en mode local (`PGHOST` = `localhost` ou `127.0.0.1`) pour faciliter les tests et ne constitue pas un mécanisme de production.
 - Google Sign-In : backend prêt (`POST /api/auth/google`), nécessite un `GOOGLE_CLIENT_ID` configuré dans `.env` et le chargement du bouton Google côté frontend pour l'utilisation finale.
 - La zone surveillée (`bbox 35.7,-6.2 → 36.0,-5.3`) couvre Tanger Med, son mouillage et une partie du trafic du Détroit (d'où la classe `TRANSIT`).
 

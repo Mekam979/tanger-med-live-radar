@@ -92,7 +92,7 @@ def main():
     forecast = fetch_json(FORECAST_URL)
     marine = fetch_json(MARINE_URL)
     if not forecast and not marine:
-        print("ECHEC : les deux API sont injoignables apres retries.")
+        print("ECHEC : les deux API sont injoignables apres retries.", file=sys.stderr)
         sys.exit(1)
 
     now = datetime.now(timezone.utc)

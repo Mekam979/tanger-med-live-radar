@@ -97,10 +97,16 @@ def main(partition=None):
     try:
         conn = connect()
     except Exception as e:
-        print("Connexion PostgreSQL impossible. Verifie que Docker tourne et que")
-        print("'docker compose up -d' a ete lance a la racine du projet.")
-        print("Erreur :", e)
-        return
+        print(
+            "Connexion PostgreSQL impossible. Verifie que Docker tourne et que",
+            file=sys.stderr,
+        )
+        print(
+            "'docker compose up -d' a ete lance a la racine du projet.",
+            file=sys.stderr,
+        )
+        print("Erreur :", e, file=sys.stderr)
+        sys.exit(1)
 
     with conn:
         with conn.cursor() as cur:
