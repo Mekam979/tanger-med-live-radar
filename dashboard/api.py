@@ -578,10 +578,50 @@ def _log_auth_event(cur, username: str | None, event_type: str, client_ip: str |
 
 
 def _ensure_auth_schema(cur):
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS users (
+            id SERIAL PRIMARY KEY,
+            username TEXT NOT NULL UNIQUE,
+            full_name TEXT NOT NULL,
+            email TEXT,
+            google_sub TEXT,
+            role TEXT NOT NULL DEFAULT 'viewer' CHECK (role IN ('admin', 'viewer')),
+            password_hash TEXT NOT NULL,
+            is_active BOOLEAN NOT NULL DEFAULT TRUE,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            last_login_at TIMESTAMPTZ
+        );
+        """
+    )
     cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS email TEXT;")
     cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS google_sub TEXT;")
     cur.execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS users_google_sub_idx ON users (google_sub) WHERE google_sub IS NOT NULL;"
+    )
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS user_sessions (
+            token_hash TEXT PRIMARY KEY,
+            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            expires_at TIMESTAMPTZ NOT NULL,
+            last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            user_agent TEXT
+        );
+        """
+    )
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS auth_audit_log (
+            id BIGSERIAL PRIMARY KEY,
+            event_time TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            username TEXT,
+            event_type TEXT NOT NULL,
+            client_ip TEXT,
+            detail TEXT
+        );
+        """
     )
     cur.execute(
         """
@@ -639,6 +679,7 @@ def auth_login(payload: LoginRequest, request: FastAPIRequest, response: Respons
         conn = connect()
         with conn:
             with conn.cursor() as cur:
+                _ensure_auth_schema(cur)
                 cur.execute(
                     """
                     SELECT id, username, full_name, role, password_hash, is_active
@@ -1169,6 +1210,7 @@ def auth_register(payload: RegisterRequest, request: FastAPIRequest, response: R
         conn = connect()
         with conn:
             with conn.cursor() as cur:
+                _ensure_auth_schema(cur)
                 cur.execute("SELECT 1 FROM users WHERE LOWER(username) = %s;", (username,))
                 if cur.fetchone():
                     _log_auth_event(cur, username, "register_conflict", client_ip, "Username already exists")
@@ -1355,6 +1397,7 @@ def auth_logout(request: FastAPIRequest, response: Response):
             conn = connect()
             with conn:
                 with conn.cursor() as cur:
+                    _ensure_auth_schema(cur)
                     cur.execute(
                         """
                         DELETE FROM user_sessions
