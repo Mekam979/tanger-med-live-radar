@@ -21,7 +21,7 @@ from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
 import psycopg2
-from fastapi import FastAPI, HTTPException, Query, Request as FastAPIRequest, Response, status
+from fastapi import Depends, FastAPI, HTTPException, Query, Request as FastAPIRequest, Response, status
 from pydantic import BaseModel, Field, StrictInt
 
 try:
@@ -225,13 +225,11 @@ class PartitionRequest(BaseModel):
 class PipelineSpecUpdate(BaseModel):
     expected_version: StrictInt = Field(ge=1)
     steps: list[dict]
-    actor: str = Field(default="api", min_length=1, max_length=100)
     summary: str = Field(min_length=1, max_length=500)
 
 
 class PipelineRollbackRequest(BaseModel):
     expected_version: StrictInt = Field(ge=1)
-    actor: str = Field(default="api", min_length=1, max_length=100)
 
 
 class AirflowAPIError(Exception):
@@ -364,13 +362,46 @@ def _raise_pipeline_store_error(exc):
     ) from exc
 
 
+def require_authenticated_user(request: FastAPIRequest) -> dict:
+    conn = None
+    try:
+        conn = connect()
+        with conn:
+            with conn.cursor() as cur:
+                _ensure_auth_schema(cur)
+                user, _ = _get_session_user(cur, request)
+                return user
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Auth check failed")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Authentication service unavailable.",
+        ) from exc
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def require_admin_user(
+    user: dict = Depends(require_authenticated_user),
+) -> dict:
+    if user.get("role") != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Admin access required.",
+        )
+    return user
+
+
 @app.get("/api/pipeline/catalog")
-def pipeline_catalog():
+def pipeline_catalog(_user: dict = Depends(require_authenticated_user)):
     return {"steps": copy.deepcopy(PIPELINE_CATALOG)}
 
 
 @app.get("/api/pipeline/spec")
-def get_pipeline_spec():
+def get_pipeline_spec(_user: dict = Depends(require_authenticated_user)):
     try:
         state = get_pipeline_state(PIPELINE_SPEC_PATH, PIPELINE_HISTORY_DIR)
     except (OSError, PipelineSpecError) as exc:
@@ -379,12 +410,15 @@ def get_pipeline_spec():
 
 
 @app.put("/api/pipeline/spec")
-def update_pipeline_spec(request: PipelineSpecUpdate):
+def update_pipeline_spec(
+    request: PipelineSpecUpdate,
+    current_user: dict = Depends(require_admin_user),
+):
     try:
         state = save_pipeline_spec(
             request.steps,
             expected_version=request.expected_version,
-            actor=request.actor,
+            actor=current_user["username"],
             summary=request.summary,
             spec_path=PIPELINE_SPEC_PATH,
             history_dir=PIPELINE_HISTORY_DIR,
@@ -405,7 +439,7 @@ def update_pipeline_spec(request: PipelineSpecUpdate):
 
 
 @app.get("/api/pipeline/history")
-def pipeline_history():
+def pipeline_history(_user: dict = Depends(require_authenticated_user)):
     try:
         return get_pipeline_history(PIPELINE_SPEC_PATH, PIPELINE_HISTORY_DIR)
     except (OSError, PipelineSpecError) as exc:
@@ -413,7 +447,10 @@ def pipeline_history():
 
 
 @app.get("/api/pipeline/anomalies")
-def pipeline_anomalies(limit: int = Query(default=50, ge=1, le=200)):
+def pipeline_anomalies(
+    limit: int = Query(default=50, ge=1, le=200),
+    _user: dict = Depends(require_authenticated_user),
+):
     try:
         conn = connect()
         try:
@@ -455,7 +492,10 @@ def pipeline_anomalies(limit: int = Query(default=50, ge=1, le=200)):
 
 
 @app.get("/api/pipeline/alerts")
-def pipeline_alerts(limit: int = Query(default=50, ge=1, le=200)):
+def pipeline_alerts(
+    limit: int = Query(default=50, ge=1, le=200),
+    _user: dict = Depends(require_authenticated_user),
+):
     try:
         conn = connect()
         try:
@@ -495,11 +535,14 @@ def pipeline_alerts(limit: int = Query(default=50, ge=1, le=200)):
 
 
 @app.post("/api/pipeline/rollback")
-def rollback_pipeline(request: PipelineRollbackRequest):
+def rollback_pipeline(
+    request: PipelineRollbackRequest,
+    current_user: dict = Depends(require_admin_user),
+):
     try:
         state = rollback_pipeline_spec(
             expected_version=request.expected_version,
-            actor=request.actor,
+            actor=current_user["username"],
             spec_path=PIPELINE_SPEC_PATH,
             history_dir=PIPELINE_HISTORY_DIR,
         )
@@ -1440,7 +1483,7 @@ def health():
 
 
 @app.get("/api/dashboard")
-def dashboard_data():
+def dashboard_data(_user: dict = Depends(require_authenticated_user)):
     try:
         conn = connect()
         try:
@@ -1534,7 +1577,10 @@ def dashboard_data():
 
 
 @app.get("/api/pipeline/metrics")
-def pipeline_metrics(limit: int = Query(default=20, ge=1, le=100)):
+def pipeline_metrics(
+    limit: int = Query(default=20, ge=1, le=100),
+    _user: dict = Depends(require_authenticated_user),
+):
     try:
         conn = connect()
         try:
@@ -1568,7 +1614,10 @@ def pipeline_metrics(limit: int = Query(default=20, ge=1, le=100)):
 
 
 @app.get("/api/pipeline/quarantine-reasons")
-def quarantine_reasons(limit: int = Query(default=50, ge=1, le=500)):
+def quarantine_reasons(
+    limit: int = Query(default=50, ge=1, le=500),
+    _user: dict = Depends(require_authenticated_user),
+):
     from collections import Counter
 
     quarantine_dir = PIPELINE_PROJECT_DIR / "data" / "quarantine"
@@ -1616,7 +1665,10 @@ def quarantine_reasons(limit: int = Query(default=50, ge=1, le=500)):
 
 
 @app.get("/api/airflow/runs")
-def airflow_runs(limit: int = Query(default=10, ge=1, le=50)):
+def airflow_runs(
+    limit: int = Query(default=10, ge=1, le=50),
+    _user: dict = Depends(require_authenticated_user),
+):
     dag_id = quote(AIRFLOW_DAG_ID, safe="")
     try:
         result = _airflow_get_json(
@@ -1632,7 +1684,10 @@ def airflow_runs(limit: int = Query(default=10, ge=1, le=50)):
 
 
 @app.get("/api/airflow/runs/{dag_run_id}/tasks")
-def airflow_tasks(dag_run_id: str):
+def airflow_tasks(
+    dag_run_id: str,
+    _user: dict = Depends(require_authenticated_user),
+):
     dag_id = quote(AIRFLOW_DAG_ID, safe="")
     run_id = quote(dag_run_id, safe="")
     try:
@@ -1650,6 +1705,7 @@ def airflow_task_logs(
     dag_run_id: str,
     task_id: str,
     try_number: int = Query(default=1, ge=1),
+    _user: dict = Depends(require_authenticated_user),
 ):
     dag_id = quote(AIRFLOW_DAG_ID, safe="")
     run_id = quote(dag_run_id, safe="")
@@ -1905,7 +1961,10 @@ def _start_pipeline_job(mode, request):
     "/api/pipeline/backfill",
     status_code=status.HTTP_202_ACCEPTED,
 )
-def start_partition_backfill(request: PartitionRequest):
+def start_partition_backfill(
+    request: PartitionRequest,
+    _admin: dict = Depends(require_admin_user),
+):
     return _start_pipeline_job("backfill", request)
 
 
@@ -1913,10 +1972,16 @@ def start_partition_backfill(request: PartitionRequest):
     "/api/pipeline/idempotence",
     status_code=status.HTTP_202_ACCEPTED,
 )
-def start_idempotence_check(request: PartitionRequest):
+def start_idempotence_check(
+    request: PartitionRequest,
+    _admin: dict = Depends(require_admin_user),
+):
     return _start_pipeline_job("idempotence", request)
 
 
 @app.get("/api/pipeline/jobs/{job_id}")
-def get_pipeline_job(job_id: str):
+def get_pipeline_job(
+    job_id: str,
+    _user: dict = Depends(require_authenticated_user),
+):
     return _pipeline_job_snapshot(job_id)

@@ -112,7 +112,18 @@ Les tables `users`, `user_sessions`, `auth_audit_log` et `password_reset_tokens`
 | Pipeline & monitoring | `GET/PUT /api/pipeline/spec` · `POST /api/pipeline/rollback` · `GET /api/pipeline/catalog` · `GET /api/pipeline/history` · `GET /api/pipeline/metrics` · `GET /api/pipeline/quarantine-reasons` · `GET /api/pipeline/anomalies` · `GET /api/pipeline/alerts` · `POST /api/pipeline/backfill` · `POST /api/pipeline/idempotence` · `GET /api/pipeline/jobs/{job_id}` |
 | Airflow | `GET /api/airflow/runs` · `GET /api/airflow/runs/{dag_run_id}/tasks` · `GET /api/airflow/runs/{dag_run_id}/tasks/{task_id}/logs` |
 
-> **Sécurité :** Mots de passe hachés avec **`scrypt`** (`n=16384, r=8, p=1`), jetons de session et de réinitialisation stockés uniquement sous forme de hash **SHA-256**, cookie `radar_session` (`HttpOnly`, `SameSite=Lax`). Le jeton de réinitialisation n'est jamais écrit dans les logs. Aucun envoi SMTP n'est implémenté : en mode local uniquement (`PGHOST` = `localhost` ou `127.0.0.1`), `/api/auth/forgot-password` renvoie `dev_reset_token` pour les tests (limite locale, pas une fonctionnalité de production).
+> **Sécurité & contrôle d'accès (F-W1) :** Mots de passe hachés avec **`scrypt`** (`n=16384, r=8, p=1`), jetons de session et de réinitialisation stockés uniquement sous forme de hash **SHA-256**, cookie `radar_session` (`HttpOnly`, `SameSite=Lax`). Le jeton de réinitialisation n'est jamais écrit dans les logs. Aucun envoi SMTP n'est implémenté : en mode local uniquement (`PGHOST` = `localhost` ou `127.0.0.1`), `/api/auth/forgot-password` renvoie `dev_reset_token` pour les tests (limite locale, pas une fonctionnalité de production).
+>
+> **Politique d'accès API (fail-closed via `Depends`) :**
+> - **Publiques** : `GET /api/health`, `POST /api/auth/login`, `POST /api/auth/register`, `GET /api/auth/config`, `POST /api/auth/google`, `POST /api/auth/forgot-password`, `POST /api/auth/reset-password`, `POST /api/auth/logout`.
+> - **Authentifiées (`viewer` ou `admin`, sinon `401`)** : `GET /api/dashboard`, toutes les lectures `/api/pipeline/*` (`catalog`, `spec`, `history`, `anomalies`, `alerts`, `metrics`, `quarantine-reasons`, `jobs/{job_id}`), toutes les lectures `/api/airflow/*` et les endpoints de compte (`/api/auth/me`, `profile`, `change-password`, `sessions`, `logout-all`, `audit-log`).
+> - **Admin uniquement (`401` sans session, `403` si `viewer`)** : `PUT /api/pipeline/spec`, `POST /api/pipeline/rollback`, `POST /api/pipeline/backfill`, `POST /api/pipeline/idempotence`, `GET /api/admin/users`, `PATCH /api/admin/users/{target_user_id}`.
+> - **Traçabilité** : le champ `actor` enregistré dans l'historique du pipeline est dérivé exclusivement de la session authentifiée (`username`), jamais du corps de la requête.
+>
+> **Création du premier compte admin :** aucun identifiant n'est codé en dur et toute inscription crée un compte `viewer`. Pour promouvoir le premier admin en local : crée d'abord ton compte depuis la page d'inscription (ou `POST /api/auth/register`), puis exécute :
+> ```powershell
+> docker compose exec warehouse psql -U radar -d tanger_med -c "UPDATE users SET role = 'admin' WHERE username = 'VOTRE_COMPTE';"
+> ```
 
 ---
 
