@@ -77,11 +77,12 @@ def test_put_validates_saves_new_version_and_tracks_history(
     request = api.PipelineSpecUpdate(
         expected_version=1,
         steps=spec_steps_with_teleportation(),
-        actor="demo-user",
         summary="Add teleportation detection",
     )
 
-    response = api.update_pipeline_spec(request)
+    response = api.update_pipeline_spec(
+        request, current_user={"username": "demo-user", "role": "admin"}
+    )
     history = api.pipeline_history()
 
     assert response["version"] == 2
@@ -97,12 +98,14 @@ def test_put_validates_saves_new_version_and_tracks_history(
 def test_put_rejects_stale_version_without_overwriting_current_spec(
     pipeline_spec_files,
 ):
+    admin = {"username": "demo-user", "role": "admin"}
     api.update_pipeline_spec(
         api.PipelineSpecUpdate(
             expected_version=1,
             steps=get_default_pipeline_spec()["steps"],
             summary="Save version two",
-        )
+        ),
+        current_user=admin,
     )
 
     with pytest.raises(HTTPException) as error:
@@ -111,7 +114,8 @@ def test_put_rejects_stale_version_without_overwriting_current_spec(
                 expected_version=1,
                 steps=spec_steps_with_teleportation(),
                 summary="Stale write",
-            )
+            ),
+            current_user=admin,
         )
 
     assert error.value.status_code == 409
@@ -128,7 +132,9 @@ def test_put_rejects_unknown_step_type(pipeline_spec_files):
     )
 
     with pytest.raises(HTTPException) as error:
-        api.update_pipeline_spec(request)
+        api.update_pipeline_spec(
+            request, current_user={"username": "demo-user", "role": "admin"}
+        )
 
     assert error.value.status_code == 422
 
@@ -136,16 +142,19 @@ def test_put_rejects_unknown_step_type(pipeline_spec_files):
 def test_rollback_restores_previous_steps_and_increments_version(
     pipeline_spec_files,
 ):
+    admin = {"username": "demo-user", "role": "admin"}
     api.update_pipeline_spec(
         api.PipelineSpecUpdate(
             expected_version=1,
             steps=spec_steps_with_teleportation(),
             summary="Add optional step",
-        )
+        ),
+        current_user=admin,
     )
 
     response = api.rollback_pipeline(
-        api.PipelineRollbackRequest(expected_version=2, actor="demo-user")
+        api.PipelineRollbackRequest(expected_version=2),
+        current_user=admin,
     )
 
     assert response["version"] == 3
@@ -169,7 +178,8 @@ def test_spec_save_succeeds_when_airflow_is_unavailable(
             expected_version=1,
             steps=get_default_pipeline_spec()["steps"],
             summary="Update without Airflow",
-        )
+        ),
+        current_user={"username": "demo-user", "role": "admin"},
     )
 
     assert response["version"] == 2
@@ -192,7 +202,8 @@ def test_spec_save_reports_pending_until_airflow_reparses(
             expected_version=1,
             steps=get_default_pipeline_spec()["steps"],
             summary="Await Airflow parse",
-        )
+        ),
+        current_user={"username": "demo-user", "role": "admin"},
     )
 
     assert response["airflow_sync"]["status"] == "pending"
@@ -200,7 +211,10 @@ def test_spec_save_reports_pending_until_airflow_reparses(
 
 def test_rollback_requires_a_previous_version(pipeline_spec_files):
     with pytest.raises(HTTPException) as error:
-        api.rollback_pipeline(api.PipelineRollbackRequest(expected_version=1))
+        api.rollback_pipeline(
+            api.PipelineRollbackRequest(expected_version=1),
+            current_user={"username": "demo-user", "role": "admin"},
+        )
 
     assert error.value.status_code == 409
 
@@ -224,7 +238,8 @@ def test_failed_atomic_spec_replace_keeps_current_version(
                 expected_version=1,
                 steps=get_default_pipeline_spec()["steps"],
                 summary="Atomic replace test",
-            )
+            ),
+            current_user={"username": "demo-user", "role": "admin"},
         )
 
     assert error.value.status_code == 500

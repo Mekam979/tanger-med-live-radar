@@ -1020,8 +1020,14 @@ async function fetchApiJson<T>(
   url: string,
   signal: AbortSignal,
 ): Promise<T> {
-  const response = await fetch(url, { signal });
+  const response = await fetch(url, { signal, credentials: "same-origin" });
   if (!response.ok) {
+    if (response.status === 401) {
+      throw new Error("Session expirée ou non authentifiée. Veuillez vous reconnecter.");
+    }
+    if (response.status === 403) {
+      throw new Error("Accès refusé : rôle administrateur requis.");
+    }
     const body = await response.json().catch(() => null);
     throw new Error(body?.detail ?? `API request failed (${response.status}).`);
   }
@@ -1406,7 +1412,7 @@ function AirflowLogsPanel() {
   );
 }
 
-function PipelineStudio() {
+function PipelineStudio({ isAdmin }: { isAdmin: boolean }) {
   const [catalog, setCatalog] = useState<Record<string, PipelineCatalogEntry>>({});
   const [spec, setSpec] = useState<PipelineSpec | null>(null);
   const [originalSpec, setOriginalSpec] = useState<PipelineSpec | null>(null);
@@ -1547,15 +1553,21 @@ function PipelineStudio() {
     try {
       const response = await fetch("/api/pipeline/spec", {
         method: "PUT",
+        credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           expected_version: spec.version,
           steps: spec.steps,
-          actor: "Interface Pipeline",
           summary: "Modification depuis le Studio",
         }),
       });
       if (!response.ok) {
+        if (response.status === 401) {
+          throw new Error("Session expirée ou non authentifiée. Veuillez vous reconnecter.");
+        }
+        if (response.status === 403) {
+          throw new Error("Action réservée aux administrateurs.");
+        }
         const body = await response.json().catch(() => null);
         throw new Error(body?.detail?.message ?? body?.detail ?? "Enregistrement impossible.");
       }
@@ -1579,13 +1591,19 @@ function PipelineStudio() {
     try {
       const response = await fetch("/api/pipeline/rollback", {
         method: "POST",
+        credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           expected_version: spec.version,
-          actor: "Interface Pipeline",
         }),
       });
       if (!response.ok) {
+        if (response.status === 401) {
+          throw new Error("Session expirée ou non authentifiée. Veuillez vous reconnecter.");
+        }
+        if (response.status === 403) {
+          throw new Error("Action réservée aux administrateurs.");
+        }
         const body = await response.json().catch(() => null);
         throw new Error(body?.detail ?? "Retour impossible.");
       }
@@ -1625,10 +1643,10 @@ function PipelineStudio() {
             }} disabled={!dirty || saving}>
               Annuler
             </button>
-            <button type="button" className="operation-button" onClick={() => void rollback()} disabled={saving || history.length < 2}>
+            <button type="button" className="operation-button" onClick={() => void rollback()} disabled={!isAdmin || saving || history.length < 2}>
               Revenir à la version précédente
             </button>
-            <button type="button" className="operation-button operation-button--primary" onClick={() => void save()} disabled={!dirty || saving}>
+            <button type="button" className="operation-button operation-button--primary" onClick={() => void save()} disabled={!isAdmin || !dirty || saving}>
               {saving ? "Enregistrement…" : "Enregistrer"}
             </button>
           </div>
@@ -1874,9 +1892,11 @@ function PipelineResultPanels() {
 function PipelineControls({
   jobId,
   onJobIdChange,
+  isAdmin,
 }: {
   jobId: string | null;
   onJobIdChange: (jobId: string | null) => void;
+  isAdmin: boolean;
 }) {
   const [partitionDate, setPartitionDate] = useState("");
   const [partitionHour, setPartitionHour] = useState("");
@@ -1940,10 +1960,17 @@ function PipelineControls({
     try {
       const response = await fetch(`/api/pipeline/${operation}`, {
         method: "POST",
+        credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ date: partitionDate, hour }),
       });
       if (!response.ok) {
+        if (response.status === 401) {
+          throw new Error("Session expirée ou non authentifiée. Veuillez vous reconnecter.");
+        }
+        if (response.status === 403) {
+          throw new Error("Action réservée aux administrateurs.");
+        }
         const body = await response.json().catch(() => null);
         throw new Error(body?.detail ?? `Impossible de démarrer l’opération (${response.status}).`);
       }
@@ -2002,7 +2029,7 @@ function PipelineControls({
             className="operation-button operation-button--primary"
             type="button"
             onClick={() => void startOperation("backfill")}
-            disabled={busy}
+            disabled={!isAdmin || busy}
           >
             {busy && job?.operation === "backfill" ? "Backfill en cours…" : "Lancer le backfill"}
           </button>
@@ -2010,7 +2037,7 @@ function PipelineControls({
             className="operation-button"
             type="button"
             onClick={() => void startOperation("idempotence")}
-            disabled={busy}
+            disabled={!isAdmin || busy}
           >
             {busy && job?.operation === "idempotence" ? "Vérification…" : "Tester l’idempotence"}
           </button>
@@ -2420,8 +2447,14 @@ export default function App() {
 
   const refresh = useCallback(async () => {
     try {
-      const response = await fetch("/api/dashboard");
+      const response = await fetch("/api/dashboard", { credentials: "same-origin" });
       if (!response.ok) {
+        if (response.status === 401) {
+          throw new Error("Session expirée ou non authentifiée. Veuillez vous reconnecter.");
+        }
+        if (response.status === 403) {
+          throw new Error("Accès refusé : droits insuffisants.");
+        }
         const body = await response.json().catch(() => null);
         throw new Error(body?.detail ?? `L’API Tableau de bord a répondu ${response.status}`);
       }
@@ -3437,10 +3470,11 @@ export default function App() {
             />
           ) : (
             <>
-              <PipelineStudio />
+              <PipelineStudio isAdmin={authUser.role === "admin"} />
               <PipelineControls
                 jobId={pipelineJobId}
                 onJobIdChange={setPipelineJobId}
+                isAdmin={authUser.role === "admin"}
               />
               <section className="pipeline-monitoring-grid" aria-label="Pipeline monitoring">
                 <PipelineMetricsPanel />
